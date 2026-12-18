@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectWrite::*;
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIDevice3};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::WinRT::Composition::{
@@ -22,10 +22,13 @@ use windows::Win32::System::WinRT::Composition::{
 };
 use windows_numerics::Matrix3x2;
 
+/// Fábricas e device de desenho. Clonar só incrementa as referências COM.
+#[derive(Clone)]
 pub struct Graphics {
     dwrite: IDWriteFactory,
     wic: IWICImagingFactory,
     device: CompositionGraphicsDevice,
+    dxgi: IDXGIDevice,
 }
 
 pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
@@ -84,7 +87,7 @@ impl Graphics {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Self { dwrite, wic, device })
+            Ok(Self { dwrite, wic, device, dxgi })
         }
     }
 
@@ -229,6 +232,30 @@ impl Graphics {
             );
         }
         Ok(())
+    }
+
+    /// Devolve a memória de superfícies que não existem mais (ex.: depois de fechar a
+    /// janela de configurações): o atlas da composição e os buffers do device D3D.
+    pub fn trim(&self) {
+        let _ = self.device.Trim();
+        if let Ok(dxgi) = self.dxgi.cast::<IDXGIDevice3>() {
+            unsafe { dxgi.Trim() };
+        }
+    }
+
+    /// Largura (DIPs) que o texto ocupa numa linha.
+    pub fn measure(&self, format: &IDWriteTextFormat, text: &str) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, 10_000.0, 1_000.0) else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            match layout.GetMetrics(&mut metrics) {
+                Ok(()) => metrics.widthIncludingTrailingWhitespace,
+                Err(_) => 0.0,
+            }
+        }
     }
 
     /// Decodifica uma imagem (PNG/JPEG/...) para BGRA pré-multiplicado, limitada a `max_px`.

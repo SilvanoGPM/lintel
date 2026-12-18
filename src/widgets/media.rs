@@ -452,6 +452,19 @@ impl MediaWidget {
         Ok(())
     }
 
+    fn toggle_play(&mut self, ctx: &WidgetContext, session: &Session) -> Result<()> {
+        let _ = session.TryTogglePlayPauseAsync();
+        // Resposta otimista: o ícone e o equalizer mudam na hora.
+        if let Some(snap) = &mut self.shown {
+            snap.position_s += if snap.playing { snap.captured.elapsed().as_secs_f64() } else { 0.0 };
+            snap.captured = Instant::now();
+            snap.playing = !snap.playing;
+        }
+        self.draw_controls(ctx)?;
+        self.update_bars(ctx)?;
+        self.update_progress(ctx)
+    }
+
     fn redraw_all(&self, ctx: &WidgetContext) -> Result<()> {
         self.refresh_art(ctx)?;
         self.draw_text(ctx)?;
@@ -724,16 +737,7 @@ impl Widget for MediaWidget {
         if hit(-BUTTON_SPACING) {
             let _ = session.TrySkipPreviousAsync();
         } else if hit(0.0) {
-            let _ = session.TryTogglePlayPauseAsync();
-            // Resposta otimista: o ícone e o equalizer mudam na hora.
-            if let Some(snap) = &mut self.shown {
-                snap.position_s += if snap.playing { snap.captured.elapsed().as_secs_f64() } else { 0.0 };
-                snap.captured = Instant::now();
-                snap.playing = !snap.playing;
-            }
-            self.draw_controls(ctx)?;
-            self.update_bars(ctx)?;
-            self.update_progress(ctx)?;
+            self.toggle_play(ctx, &session)?;
         } else if hit(BUTTON_SPACING) {
             let _ = session.TrySkipNextAsync();
         } else {
@@ -764,5 +768,15 @@ impl Widget for MediaWidget {
             self.update_bars(ctx)?;
         }
         self.update_progress(ctx)
+    }
+
+    fn wants_visible(&self) -> bool {
+        self.shown.as_ref().is_some_and(|s| s.playing)
+    }
+
+    fn primary_action(&mut self, ctx: &WidgetContext) -> Result<bool> {
+        let Some(session) = self.session() else { return Ok(false) };
+        self.toggle_play(ctx, &session)?;
+        Ok(true)
     }
 }

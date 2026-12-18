@@ -9,8 +9,8 @@ use windows::core::Result;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual,
-    ShapeVisual, SpriteVisual,
+    CompositionColorBrush, CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
+    ContainerVisual, ShapeVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::HWND;
 use windows_numerics::{Vector2, Vector3};
@@ -71,47 +71,91 @@ impl Shape {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Geometria da janela. O HWND ocupa a largura inteira do monitor (só a região clicável
+/// acompanha a ilha), então mudar a posição horizontal é só mudar `center`.
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Metrics {
+    /// Escala de DPI × tamanho escolhido pelo usuário.
     pub scale: f32,
+    /// Largura do monitor (e da janela), em px.
+    pub width: f32,
+    /// Centro horizontal da ilha, em px da janela.
+    pub center: f32,
 }
 
 impl Metrics {
-    /// Tamanho fixo do HWND em pixels (comporta o estado expandido + folga).
-    pub fn window_size(&self) -> (i32, i32) {
-        let w = (EXPANDED_W + PAD * 2.0) * self.scale;
-        let h = (EXPANDED_H + PAD) * self.scale;
-        (w.ceil() as i32, h.ceil() as i32)
+    /// `position`: 0 = o mais à esquerda possível, 1 = o mais à direita. A ilha expandida
+    /// (com as orelhas e a folga da mola) fica sempre inteira dentro do monitor.
+    pub fn new(scale: f32, width: f32, position: f32) -> Self {
+        let mut m = Self { scale, width, center: width / 2.0 };
+        m.center = m.center_for(position);
+        m
     }
 
-    fn shape(&self, w: f32, h: f32, radius: f32) -> Shape {
-        let (win_w, _) = self.window_size();
+    /// Meia largura que precisa caber dentro do monitor, em px.
+    fn half_extent(&self) -> f32 {
+        (EXPANDED_W / 2.0 + EAR + PAD) * self.scale
+    }
+
+    pub fn center_for(&self, position: f32) -> f32 {
+        let half = self.half_extent();
+        let free = self.width - half * 2.0;
+        if free <= 0.0 {
+            return (self.width / 2.0).round();
+        }
+        (half + position.clamp(0.0, 1.0) * free).round()
+    }
+
+    /// Inverso de `center_for`: a fração para um centro (px) desejado.
+    pub fn position_for(&self, center: f32) -> f32 {
+        let half = self.half_extent();
+        let free = self.width - half * 2.0;
+        if free <= 0.0 {
+            return 0.5;
+        }
+        ((center - half) / free).clamp(0.0, 1.0)
+    }
+
+    /// Tamanho do HWND em pixels: o monitor inteiro de largura, altura da ilha expandida + folga.
+    pub fn window_size(&self) -> (i32, i32) {
+        let h = (EXPANDED_H + PAD) * self.scale;
+        (self.width.ceil() as i32, h.ceil() as i32)
+    }
+
+    pub fn shape(&self, w: f32, h: f32, radius: f32) -> Shape {
         let (w, h) = (w * self.scale, h * self.scale);
         Shape {
-            x: ((win_w as f32 - w) / 2.0).round(),
+            x: (self.center - w / 2.0).round(),
             y: 0.0,
             w: w.round(),
             h: h.round(),
             radius: radius * self.scale,
         }
     }
-}
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Backdrop {
-    /// Blur real do que está atrás da janela (HostBackdropBrush), sob um preto translúcido.
-    Host,
-    /// Preto sólido, sem blur (padrão: é o visual do notch e não tem nada vazando nas bordas).
-    Tint,
-}
-
-impl Backdrop {
-    pub fn from_env() -> Self {
-        match std::env::var("ISLAND_BACKDROP").as_deref() {
-            Ok("host") | Ok("blur") => Backdrop::Host,
-            _ => Backdrop::Tint,
-        }
+    /// Forma compacta para uma largura em DIPs (usada para a zona de gatilho).
+    pub fn compact_shape(&self, w: f32) -> Shape {
+        self.shape(w, COMPACT_H, COMPACT_RADIUS)
     }
+
+    /// Retângulo (px) que cobre a ilha expandida, as orelhas e o overshoot da mola.
+    pub fn expanded_bounds(&self) -> (i32, i32, i32, i32) {
+        let s = self.shape(EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS);
+        let extra = (EAR + PAD) * self.scale;
+        (
+            (s.x - extra).floor() as i32,
+            0,
+            (s.x + s.w + extra).ceil() as i32,
+            (s.h + PAD * self.scale).ceil() as i32,
+        )
+    }
+}
+
+/// Material da ilha: preto com opacidade `alpha`, com ou sem o blur do que está atrás.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Material {
+    pub blur: bool,
+    pub alpha: u8,
 }
 
 /// Monta o contexto de widget emprestando só os campos necessários
@@ -142,13 +186,16 @@ pub struct Island {
     /// O preenchimento preto. É uma forma (com antialiasing), não um recorte: é ela que
     /// define o contorno visível da ilha.
     fill: ShapeVisual,
+    fill_brush: CompositionColorBrush,
+    /// Blur do que está atrás (HostBackdropBrush), quando ligado.
+    blur: Option<SpriteVisual>,
     fill_geometry: CompositionRoundedRectangleGeometry,
     /// Mesma forma, 1 px para dentro. Recortes (clips) não têm antialiasing, então a borda
     /// serrilhada deles fica escondida sob a borda suave do preenchimento.
     clip_geometry: CompositionRoundedRectangleGeometry,
     /// Orelhas esquerda e direita (a direita é a esquerda espelhada).
     ears: [SpriteVisual; 2],
-    tint_alpha: u8,
+    material: Material,
     metrics: Metrics,
     expanded: bool,
     visible: bool,
@@ -165,7 +212,7 @@ impl Island {
     pub fn new(
         hwnd: HWND,
         metrics: Metrics,
-        backdrop: Backdrop,
+        material: Material,
         widgets: Vec<Box<dyn Widget>>,
     ) -> Result<Self> {
         let compositor = Compositor::new()?;
@@ -180,32 +227,21 @@ impl Island {
         let fill_geometry = compositor.CreateRoundedRectangleGeometry()?;
         let clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
 
-        // 1) Blur do que está atrás (por baixo do preto).
+        // 1) Blur do que está atrás (por baixo do preto), se ligado (ver `set_material`).
         let backdrop_box = compositor.CreateContainerVisual()?;
         backdrop_box.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip_geometry)?)?;
-        if backdrop == Backdrop::Host {
-            let blur = compositor.CreateSpriteVisual()?;
-            blur.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
-            blur.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
-            backdrop_box.Children()?.InsertAtTop(&blur)?;
-        }
         scaler.Children()?.InsertAtTop(&backdrop_box)?;
 
-        // 2) Preto quase opaco (se funde à moldura da tela); o blur ainda aparece de leve.
-        // ISLAND_TINT (0–255) ajusta a opacidade sem recompilar.
-        let default_alpha = if backdrop == Backdrop::Host { 0xF0 } else { 0xFF };
-        let tint_alpha = std::env::var("ISLAND_TINT")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(default_alpha);
+        // 2) O preto (se funde à moldura da tela); translúcido, deixa o blur aparecer.
         let fill = compositor.CreateShapeVisual()?;
         let shape = compositor.CreateSpriteShapeWithGeometry(&fill_geometry)?;
-        shape.SetFillBrush(&compositor.CreateColorBrushWithColor(Color {
-            A: tint_alpha,
+        let fill_brush = compositor.CreateColorBrushWithColor(Color {
+            A: material.alpha,
             R: 0,
             G: 0,
             B: 0,
-        })?)?;
+        })?;
+        shape.SetFillBrush(&fill_brush)?;
         fill.Shapes()?.Append(&shape)?;
         scaler.Children()?.InsertAtTop(&fill)?;
 
@@ -235,10 +271,12 @@ impl Island {
             content_box,
             content,
             fill,
+            fill_brush,
+            blur: None,
             fill_geometry,
             clip_geometry,
             ears,
-            tint_alpha,
+            material,
             metrics,
             expanded: false,
             // Começa escondida; a janela decide quando mostrar.
@@ -246,6 +284,7 @@ impl Island {
             compact_w: IDLE_W,
             widgets,
         };
+        island.set_blur(material.blur)?;
         island.build_ears()?;
         island.mount_widgets()?;
         island.compact_w = island.wanted_compact_width();
@@ -261,7 +300,7 @@ impl Island {
         let side = self.ear_size();
         let (width, height) = (side + EAR_OVERLAP + EAR_PAD * 2.0, side + EAR_PAD * 2.0);
         let surface = self.graphics.surface(width, height)?;
-        let color = rgba(0, 0, 0, self.tint_alpha as f32 / 255.0);
+        let color = rgba(0, 0, 0, self.material.alpha as f32 / 255.0);
         let k = self.metrics.scale;
         self.graphics.draw(&surface, k, |dc, _, _| {
             // Coordenadas em DIPs: converte as medidas em px.
@@ -282,6 +321,67 @@ impl Island {
 
     pub fn scale(&self) -> f32 {
         self.metrics.scale
+    }
+
+    pub fn metrics(&self) -> Metrics {
+        self.metrics
+    }
+
+    /// Compositor e device de desenho, para a janela de configurações reaproveitar.
+    pub fn graphics(&self) -> (Compositor, Graphics) {
+        (self.compositor.clone(), self.graphics.clone())
+    }
+
+    /// Largura compacta atual, em DIPs.
+    pub fn compact_width(&self) -> f32 {
+        self.compact_w
+    }
+
+    fn set_blur(&mut self, on: bool) -> Result<()> {
+        match (on, self.blur.take()) {
+            (true, None) => {
+                let blur = self.compositor.CreateSpriteVisual()?;
+                blur.SetBrush(&self.compositor.CreateHostBackdropBrush()?)?;
+                blur.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+                self.backdrop_box.Children()?.InsertAtTop(&blur)?;
+                self.blur = Some(blur);
+            }
+            (false, Some(old)) => self.backdrop_box.Children()?.Remove(&old)?,
+            (_, keep) => self.blur = keep,
+        }
+        Ok(())
+    }
+
+    /// Troca opacidade e blur ao vivo (tela de configurações).
+    pub fn set_material(&mut self, material: Material) -> Result<()> {
+        if material == self.material {
+            return Ok(());
+        }
+        let alpha_changed = material.alpha != self.material.alpha;
+        self.material = material;
+        self.set_blur(material.blur)?;
+        if alpha_changed {
+            self.fill_brush.SetColor(Color { A: material.alpha, R: 0, G: 0, B: 0 })?;
+            // A cor das orelhas fica gravada na superfície delas.
+            self.build_ears()?;
+        }
+        Ok(())
+    }
+
+    /// Algum widget quer a ilha visível mesmo sem o mouse (ex.: mídia tocando)?
+    pub fn widgets_want_visible(&self) -> bool {
+        self.widgets.iter().any(|w| w.wants_visible())
+    }
+
+    /// Ação principal (clique na ilha compacta). `true` = algum widget tratou.
+    pub fn primary_action(&mut self) -> Result<bool> {
+        let ctx = widget_ctx!(self);
+        for widget in self.widgets.iter_mut() {
+            if widget.primary_action(&ctx)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Lado (px) das orelhas: largura extra de cada lado do corpo e altura a partir do topo.
@@ -362,8 +462,11 @@ impl Island {
         Ok(())
     }
 
-    /// Reaplica tudo sem animação (início, mudança de DPI/monitor).
+    /// Reaplica tudo sem animação (início, mudança de DPI/monitor/tamanho/posição).
     pub fn set_metrics(&mut self, metrics: Metrics) -> Result<()> {
+        if metrics == self.metrics {
+            return Ok(());
+        }
         let rescaled = (metrics.scale - self.metrics.scale).abs() > f32::EPSILON;
         self.metrics = metrics;
         if rescaled {
@@ -381,7 +484,7 @@ impl Island {
         }
         self.fill.SetSize(size)?;
         // Ancorado no centro do topo: a escala vertical cresce a ilha a partir da borda.
-        self.scaler.SetCenterPoint(Vector3 { X: w as f32 / 2.0, Y: 0.0, Z: 0.0 })?;
+        self.scaler.SetCenterPoint(Vector3 { X: self.metrics.center, Y: 0.0, Z: 0.0 })?;
         stop(&self.scaler, "Scale")?;
         self.scaler.SetScale(visibility_scale(self.visible))?;
         self.scaler.SetIsVisible(self.visible)?;

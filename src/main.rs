@@ -5,6 +5,8 @@ mod compositor;
 mod config;
 mod island;
 mod render;
+mod settings;
+mod tray;
 mod widgets;
 mod window;
 

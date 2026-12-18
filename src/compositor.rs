@@ -13,6 +13,32 @@ use windows::Win32::System::WinRT::{
 };
 use windows_numerics::{Vector2, Vector3};
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Multiplicador global de duração das animações (bits de um f32). 0 = sem animação.
+static SPEED: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0
+
+/// Define a velocidade de todas as animações: `Some(fator)` multiplica todas as durações
+/// (molas, fades e atrasos) pelo mesmo fator, para as sequências continuarem sincronizadas;
+/// `None` = sem animação (os valores finais são aplicados na hora).
+pub fn set_animation_speed(factor: Option<f32>) {
+    SPEED.store(factor.unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+}
+
+/// Fator atual; `None` = animações desligadas.
+pub fn animation_factor() -> Option<f32> {
+    let f = f32::from_bits(SPEED.load(Ordering::Relaxed));
+    (f > 0.0).then_some(f)
+}
+
+/// Converte uma duração "nominal" em segundos para a velocidade atual.
+pub fn scaled_s(seconds: f32) -> f32 {
+    animation_factor().map_or(0.0, |f| seconds * f)
+}
+
+/// Duração mínima usada quando as animações estão desligadas (o valor final "pula").
+const INSTANT_S: f32 = 0.001;
+
 /// Cria um DispatcherQueue na thread atual (que já fez RoInitialize STA).
 pub fn create_dispatcher_queue() -> Result<DispatcherQueueController> {
     let options = DispatcherQueueOptions {
@@ -108,6 +134,10 @@ pub fn spring_to(
     target: Value,
     spring: Spring,
 ) -> Result<()> {
+    let Some(factor) = animation_factor() else {
+        return instant(compositor, object, property, target);
+    };
+    let spring = Spring { response_s: spring.response_s * factor, ..spring };
     let duration = spring.settle_s();
     let anim = keyframe_animation(compositor, target)?;
     anim.SetDuration(ticks(duration))?;
@@ -131,16 +161,28 @@ pub fn tween_to(
     duration_ms: u32,
     delay_ms: u32,
 ) -> Result<()> {
+    let Some(factor) = animation_factor() else {
+        return instant(compositor, object, property, target);
+    };
     let anim = keyframe_animation(compositor, target)?;
-    anim.SetDuration(ticks(duration_ms as f32 / 1000.0))?;
+    anim.SetDuration(ticks((duration_ms as f32 / 1000.0 * factor).max(INSTANT_S)))?;
     if delay_ms > 0 {
-        anim.SetDelayTime(ticks(delay_ms as f32 / 1000.0))?;
+        anim.SetDelayTime(ticks(delay_ms as f32 / 1000.0 * factor))?;
     }
     let ease = compositor.CreateCubicBezierEasingFunction(
         Vector2 { X: 0.2, Y: 0.0 },
         Vector2 { X: 0.0, Y: 1.0 },
     )?;
     anim.InsertExpressionKeyFrameWithEasingFunction(1.0, &HSTRING::from("Final"), &ease)?;
+    let object: CompositionObject = object.cast()?;
+    object.StartAnimation(&HSTRING::from(property), &anim)
+}
+
+/// Aplica o valor final praticamente na hora (animações desligadas).
+fn instant(compositor: &Compositor, object: &impl Interface, property: &str, target: Value) -> Result<()> {
+    let anim = keyframe_animation(compositor, target)?;
+    anim.SetDuration(ticks(INSTANT_S))?;
+    anim.InsertExpressionKeyFrame(1.0, &HSTRING::from("Final"))?;
     let object: CompositionObject = object.cast()?;
     object.StartAnimation(&HSTRING::from(property), &anim)
 }

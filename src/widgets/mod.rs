@@ -49,4 +49,16 @@ pub trait Widget {
 
     /// Chamado na thread de UI quando chega um `WM_WIDGET` deste widget.
     fn update(&mut self, ctx: &WidgetContext) -> Result<()>;
+
+    /// Quer a ilha visível mesmo sem o mouse por perto (ex.: mídia tocando)? Só vale com a
+    /// opção "visível enquanto toca mídia".
+    fn wants_visible(&self) -> bool {
+        false
+    }
+
+    /// Ação principal de um clique na ilha compacta (ex.: tocar/pausar). `true` = tratou;
+    /// senão, o clique expande a ilha.
+    fn primary_action(&mut self, _ctx: &WidgetContext) -> Result<bool> {
+        Ok(false)
+    }
 }
