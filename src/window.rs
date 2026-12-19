@@ -73,6 +73,8 @@ const TRIM_AFTER_MS: u32 = 90_000;
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_PALETTE: i32 = 2;
 const HOTKEY_PIN: i32 = 3;
+/// Atalhos dos plugins: `HOTKEY_PLUGIN + índice` em `State::plugin_hotkeys`.
+const HOTKEY_PLUGIN: i32 = 100;
 
 /// A tela de configurações mudou `Config`: aplica o que mudou.
 const WM_APPLY_CONFIG: u32 = WM_APP + 7;
@@ -158,6 +160,9 @@ struct State {
     alert_shown: bool,
     palette_registered: Option<Hotkey>,
     pin_registered: Option<Hotkey>,
+    /// Atalhos declarados pelos plugins rodando, com o que de fato ficou registrado.
+    plugin_hotkeys: Vec<(crate::plugins::PluginHotkey, Option<Hotkey>)>,
+    plugin_hotkeys_suspended: bool,
     clock_minute: u32,
     /// A paleta está aberta (no lugar da ilha, que se esconde).
     palette_open: bool,
@@ -256,6 +261,8 @@ pub fn run() -> Result<()> {
                 alert_shown: false,
                 palette_registered: None,
                 pin_registered: None,
+                plugin_hotkeys: Vec::new(),
+                plugin_hotkeys_suspended: false,
                 clock_minute: 0,
                 palette_open: false,
             })
@@ -1109,6 +1116,13 @@ fn region_after_resize(hwnd: HWND) {
 
 /// Recompõe o conteúdo da ilha a partir das views dos plugins.
 fn refresh_content(hwnd: HWND) {
+    // Plugins que ligaram/desligaram (ou atalhos gravados): refaz os atalhos deles.
+    with_state(|s| {
+        let defs = s.host.hotkey_defs();
+        if defs.len() != s.plugin_hotkeys.len() || defs.iter().zip(&s.plugin_hotkeys).any(|(a, (b, _))| a != b) {
+            register_plugin_hotkeys(s, defs);
+        }
+    });
     let resized = with_state(|s| {
         let content = s.host.content();
         s.island.set_content(content).unwrap_or(false)
@@ -1494,14 +1508,25 @@ fn try_register(hwnd: HWND, hotkey: Hotkey) -> bool {
     register_hotkey_key(hwnd, HOTKEY_TOGGLE, hotkey)
 }
 
-/// Registra o atalho `id`: `RegisterHotKey`, ou o gancho da Win sozinha (que manda o mesmo
-/// `WM_HOTKEY`).
+/// Registra o atalho `id`: `RegisterHotKey`, ou o gancho de teclado (que manda o mesmo
+/// `WM_HOTKEY`) para a Win sozinha e, nos atalhos de plugins, para combinações com Win que o
+/// Windows reserva para si (Win+V, Win+E…), que `RegisterHotKey` recusa.
 fn register_hotkey_key(hwnd: HWND, id: i32, hotkey: Hotkey) -> bool {
     if hotkey.is_win_tap() {
-        crate::winkey::set(hwnd, id, true)
-    } else {
-        unsafe { RegisterHotKey(Some(hwnd), id, hotkey.modifiers | MOD_NOREPEAT, hotkey.key.0 as u32).is_ok() }
+        return crate::winkey::set(hwnd, id, true);
     }
+    if unsafe { RegisterHotKey(Some(hwnd), id, hotkey.modifiers | MOD_NOREPEAT, hotkey.key.0 as u32).is_ok() } {
+        return true;
+    }
+    // Só para atalhos de plugins (o pedido foi o Win+V do histórico): os da ilha continuam
+    // avisando quando a combinação já é de outro programa.
+    let captured = id >= HOTKEY_PLUGIN
+        && hotkey.modifiers.0 & windows::Win32::UI::Input::KeyboardAndMouse::MOD_WIN.0 != 0
+        && crate::winkey::set_combo(hwnd, id, hotkey.modifiers, hotkey.key, true);
+    if captured {
+        eprintln!("atalho {hotkey} (id {id}): reservado pelo Windows, capturado pelo gancho de teclado");
+    }
+    captured
 }
 
 fn unregister_hotkey(hwnd: HWND, id: i32) {
@@ -1509,6 +1534,110 @@ fn unregister_hotkey(hwnd: HWND, id: i32) {
         let _ = UnregisterHotKey(Some(hwnd), id);
     }
     crate::winkey::set(hwnd, id, false);
+    crate::winkey::set_combo(hwnd, id, Default::default(), Default::default(), false);
+}
+
+// --- Atalhos dos plugins --------------------------------------------------------------------
+
+/// Quem já usa `hotkey` entre os atalhos da ilha (fora o atalho de plugin `except`).
+fn hotkey_owner(s: &State, hotkey: Hotkey, except: Option<usize>) -> Option<String> {
+    let c = &s.config;
+    if c.toggle_hotkey == Some(hotkey) {
+        return Some("o atalho da ilha".into());
+    }
+    if c.palette_hotkey == Some(hotkey) {
+        return Some("o atalho da paleta".into());
+    }
+    if c.pin_hotkey == Some(hotkey) {
+        return Some("o atalho de fixar".into());
+    }
+    s.plugin_hotkeys
+        .iter()
+        .enumerate()
+        .find(|(i, (d, _))| Some(*i) != except && Hotkey::parse(&d.value) == Some(hotkey))
+        .map(|(_, (d, _))| format!("“{}” ({})", d.title, d.plugin_name))
+}
+
+fn register_plugin_hotkeys(s: &mut State, defs: Vec<crate::plugins::PluginHotkey>) {
+    for i in 0..s.plugin_hotkeys.len().max(defs.len()) {
+        unregister_hotkey(s.hwnd, HOTKEY_PLUGIN + i as i32);
+    }
+    s.plugin_hotkeys = defs.into_iter().map(|d| (d, None)).collect();
+    if s.plugin_hotkeys_suspended {
+        return;
+    }
+    for i in 0..s.plugin_hotkeys.len() {
+        let Some(hotkey) = Hotkey::parse(&s.plugin_hotkeys[i].0.value) else { continue };
+        // Em conflito com um atalho da ilha ou de um plugin anterior, fica sem registrar
+        // (a tela de configurações avisa).
+        let c = &s.config;
+        let taken = [c.toggle_hotkey, c.palette_hotkey, c.pin_hotkey].contains(&Some(hotkey))
+            || s.plugin_hotkeys[..i].iter().any(|(d, _)| Hotkey::parse(&d.value) == Some(hotkey));
+        if taken {
+            continue;
+        }
+        if register_hotkey_key(s.hwnd, HOTKEY_PLUGIN + i as i32, hotkey) {
+            s.plugin_hotkeys[i].1 = Some(hotkey);
+        }
+    }
+}
+
+/// Atalhos dos plugins: (declaração, registrado de fato).
+pub fn plugin_hotkeys() -> Vec<(crate::plugins::PluginHotkey, bool)> {
+    with_state(|s| {
+        s.plugin_hotkeys
+            .iter()
+            .map(|(d, reg)| (d.clone(), d.value.is_empty() || (reg.is_some() && *reg == Hotkey::parse(&d.value))))
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Grava o atalho de plugin `index` (`None` = remover). Se a combinação estiver em uso,
+/// mantém o anterior e diz por quem.
+pub fn try_set_plugin_hotkey(index: usize, hotkey: Option<Hotkey>) -> std::result::Result<(), String> {
+    let result = with_state(|s| {
+        let Some((def, _)) = s.plugin_hotkeys.get(index).cloned() else { return Err("O plugin não está rodando.".to_string()) };
+        let id = HOTKEY_PLUGIN + index as i32;
+        if let Some(h) = hotkey {
+            if let Some(owner) = hotkey_owner(s, h, Some(index)) {
+                return Err(format!("{h} já é {owner}. Tente outra."));
+            }
+            unregister_hotkey(s.hwnd, id);
+            if !register_hotkey_key(s.hwnd, id, h) {
+                // Volta o anterior.
+                s.plugin_hotkeys[index].1 = Hotkey::parse(&def.value).filter(|old| register_hotkey_key(s.hwnd, id, *old));
+                return Err(format!("{h} já é usado pelo Windows ou por outro programa. Tente outra."));
+            }
+            s.plugin_hotkeys[index].1 = Some(h);
+        } else {
+            unregister_hotkey(s.hwnd, id);
+            s.plugin_hotkeys[index].1 = None;
+        }
+        let text = hotkey.map(|h| h.to_string()).unwrap_or_default();
+        s.plugin_hotkeys[index].0.value = text.clone();
+        s.host.set_setting(&def.plugin, &def.key, JsonValue::String(text));
+        Ok(())
+    })
+    .unwrap_or_else(|| Err("A ilha está ocupada; tente de novo.".to_string()));
+    post_apply();
+    result
+}
+
+/// Desliga os atalhos dos plugins enquanto a tela de configurações grava um novo.
+pub fn suspend_plugin_hotkeys(suspend: bool) {
+    with_state(|s| {
+        s.plugin_hotkeys_suspended = suspend;
+        let defs = s.plugin_hotkeys.iter().map(|(d, _)| d.clone()).collect();
+        register_plugin_hotkeys(s, defs);
+    });
+}
+
+fn on_plugin_hotkey(index: usize) {
+    let Some(def) = with_state(|s| s.plugin_hotkeys.get(index).map(|(d, _)| d.clone())).flatten() else { return };
+    if !crate::palette::open_command(&def.plugin, &def.command) {
+        dispatch_action(&def.plugin, &def.command, JsonValue::Null);
+    }
 }
 
 /// Aplica as diferenças entre a configuração já aplicada e a atual.
@@ -1926,6 +2055,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 HOTKEY_TOGGLE => on_hotkey(hwnd, false),
                 HOTKEY_PALETTE => crate::palette::toggle(),
                 HOTKEY_PIN => toggle_pin(),
+                id if id >= HOTKEY_PLUGIN => on_plugin_hotkey((id - HOTKEY_PLUGIN) as usize),
                 _ => {}
             }
             LRESULT(0)

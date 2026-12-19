@@ -58,6 +58,8 @@ const ROW_H: f32 = 50.0;
 const LIST_PAD: f32 = 6.0;
 const FOOTER_H: f32 = 34.0;
 const MAX_ROWS: usize = 8;
+/// Painel da imagem do item selecionado (abaixo da lista).
+const PREVIEW_H: f32 = 200.0;
 const RADIUS: f32 = 26.0;
 const EAR: f32 = 12.0;
 /// Folga em volta da forma (a mola passa um pouco do tamanho final).
@@ -85,6 +87,10 @@ enum Icon {
     Glyph(String),
     /// Ícone de um app de `shell:AppsFolder` (pelo nome de análise).
     App(String),
+    /// Miniatura de uma imagem (caminho).
+    Image(String),
+    /// Amostra de cor (r, g, b, a).
+    Color([u8; 4]),
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +128,12 @@ struct Item {
     choices: Vec<(String, String)>,
     /// Sublista (ex.: histórico da área de transferência).
     children: Vec<Item>,
+    /// Imagem grande abaixo da lista quando selecionado.
+    preview: Option<String>,
+    /// Texto no painel de prévia (sem imagem).
+    preview_text: Option<String>,
+    /// Arquivo arrastável (caminho, nome da cópia).
+    file: Option<(String, Option<String>)>,
 }
 
 /// Modo argumento: a paleta pede o texto de um comando ("Inserir TODO rápido").
@@ -135,10 +147,22 @@ struct ArgMode {
     choices: Vec<(String, String)>,
     /// Modo sublista: o texto filtra os itens do comando em vez de ser enviado.
     list: bool,
+    /// Aberto direto pelo atalho do comando: o Esc fecha a paleta (não volta à busca).
+    direct: bool,
     /// Id do item que abriu o modo (para pegar a sublista atualizada).
     source: String,
     /// Busca de antes, para o Esc voltar a ela.
     query: String,
+}
+
+/// "Copiar como…": as variações de um item da sublista, abertas com →.
+#[derive(Clone, Debug)]
+struct SubList {
+    children: Vec<Item>,
+    /// Sublista de onde veio (o Esc volta para ela, no mesmo item e com o mesmo filtro).
+    prev_arg: ArgMode,
+    prev_query: String,
+    prev_selected: usize,
 }
 
 impl ArgMode {
@@ -190,6 +214,9 @@ impl Item {
             input: None,
             choices: Vec::new(),
             children: Vec::new(),
+            preview: None,
+            preview_text: None,
+            file: None,
         }
     }
     fn sub(mut self, s: impl Into<String>) -> Self {
@@ -814,6 +841,8 @@ struct Fonts {
     search_icon: IDWriteTextFormat,
     chip_icon: IDWriteTextFormat,
     footer: IDWriteTextFormat,
+    /// Texto do painel de prévia (quebra linhas).
+    body: IDWriteTextFormat,
 }
 
 struct Palette {
@@ -845,6 +874,8 @@ struct Palette {
     closing: bool,
     height: f32,
     last_mouse: (i32, i32),
+    /// Variações abertas ("Copiar como…").
+    sub: Option<SubList>,
 }
 
 thread_local! {
@@ -852,10 +883,17 @@ thread_local! {
     static HWND_CELL: Cell<Option<HWND>> = const { Cell::new(None) };
     static CLASS: Cell<bool> = const { Cell::new(false) };
     static PENDING_QUERY: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Comando a abrir (sublista/texto) assim que a paleta for criada.
+    static PENDING_COMMAND: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Imagens decodificadas (miniaturas e prévias), por caminho e tamanho em px.
+    static IMAGES: RefCell<HashMap<(String, u32), Option<windows::Win32::Graphics::Imaging::IWICBitmap>>> =
+        RefCell::new(HashMap::new());
     /// Aberta pela lupa da ilha expandida: o Esc volta para ela em vez de fechar tudo.
     static FROM_ISLAND: Cell<bool> = const { Cell::new(false) };
     /// Janela que estava na frente antes da paleta (para onde o foco volta no fim).
     static PREV_FOREGROUND: Cell<isize> = const { Cell::new(0) };
+    /// Arrastando um arquivo: a paleta (escondida) só fecha quando o arrasto termina.
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Testes automatizados: mostra sem ativar (não rouba o foco de quem usa o PC).
@@ -923,7 +961,43 @@ pub fn open_with(query: Option<&str>) {
     }
 }
 
+/// Abre a paleta já dentro do comando `command` do plugin (sublista ou texto), como pelo
+/// atalho do comando; aberta nele, fecha. `false` se o comando não abre nada na paleta (o
+/// chamador o executa direto).
+pub fn open_command(plugin: &str, command: &str) -> bool {
+    let id = format!("plugin:{plugin}:{command}");
+    let Some(item) = plugin_items().into_iter().find(|i| i.id == id) else { return false };
+    if item.children.is_empty() && item.input.is_none() {
+        return false;
+    }
+    let already = with_palette(|p| !p.closing && p.arg.as_ref().is_some_and(|a| a.source == id)).unwrap_or(false);
+    if already {
+        with_palette(|p| p.begin_close());
+        return true;
+    }
+    if HWND_CELL.with(Cell::get).is_some() {
+        with_palette(|p| {
+            p.arg = None;
+            p.edit.clear();
+            p.enter_arg(&item);
+            if let Some(arg) = &mut p.arg {
+                arg.direct = true;
+                arg.query.clear();
+            }
+            p.redraw();
+        });
+        open_with(None);
+    } else {
+        PENDING_COMMAND.with(|c| *c.borrow_mut() = Some(id));
+        open_with(None);
+    }
+    true
+}
+
 pub fn close() {
+    if DRAGGING.with(Cell::get) {
+        return;
+    }
     if let Some(hwnd) = HWND_CELL.with(Cell::get) {
         unsafe {
             let _ = DestroyWindow(hwnd);
@@ -969,28 +1043,41 @@ fn plugin_items() -> Vec<Item> {
             item.pinned = cmd.pinned;
             item.input = cmd.input;
             item.choices = cmd.choices.into_iter().map(|c| (c.value, c.label)).collect();
-            item.children = cmd
-                .children
-                .into_iter()
-                .map(|child| {
-                    let mut c = Item::new(
-                        format!("plugin:{plugin}:{}", child.id),
-                        child.title,
-                        &name,
-                        if child.icon.is_empty() { "EA86" } else { &child.icon },
-                        Act::Plugin { plugin: plugin.clone(), command: child.id },
-                    );
-                    c.subtitle = child.subtitle;
-                    c.keywords = child.keywords;
-                    c.confirm = child.confirm;
-                    // Itens de sublista mudam sempre: não entram no histórico de uso.
-                    c.dynamic = true;
-                    c
-                })
-                .collect();
+            item.children = cmd.children.into_iter().map(|child| child_item(&plugin, &name, child)).collect();
             item
         })
         .collect()
+}
+
+/// Item de sublista (ex.: entrada do histórico). Os filhos dele são as variações
+/// ("Copiar como…"), abertas com → na paleta.
+fn child_item(plugin: &str, name: &str, child: island_sdk::Command) -> Item {
+    let plugin = plugin.to_string();
+    let mut c = Item::new(
+        format!("plugin:{plugin}:{}", child.id),
+        child.title,
+        &name,
+        if child.icon.is_empty() { "EA86" } else { &child.icon },
+        Act::Plugin { plugin: plugin.clone(), command: child.id },
+    );
+    c.subtitle = child.subtitle;
+    c.keywords = child.keywords;
+    c.confirm = child.confirm;
+    if let Some(tag) = child.tag {
+        c.kind = tag;
+    }
+    if let Some(rgba) = child.color.as_deref().and_then(parse_hex_color) {
+        c.icon = Icon::Color(rgba);
+    } else if let Some(image) = child.image {
+        c.icon = Icon::Image(image);
+    }
+    c.preview = child.preview;
+    c.preview_text = child.preview_text;
+    c.file = child.file.filter(|f| std::path::Path::new(f).is_file()).map(|f| (f, child.file_name));
+    // Itens de sublista mudam sempre: não entram no histórico de uso.
+    c.dynamic = true;
+    c.children = child.children.into_iter().map(|v| child_item(&plugin, name, v)).collect();
+    c
 }
 
 fn plugin_page_items() -> Vec<Item> {
@@ -1035,7 +1122,7 @@ fn fold_items(items: &[Item]) -> Vec<(String, String, String)> {
 
 fn window_size(scale: f32) -> (i32, i32) {
     let w = (W + 2.0 * EAR + 2.0 * MARGIN) * scale;
-    let h = (INPUT_H + 2.0 * LIST_PAD + MAX_ROWS as f32 * ROW_H + FOOTER_H + MARGIN) * scale;
+    let h = (INPUT_H + 2.0 * LIST_PAD + MAX_ROWS as f32 * ROW_H + PREVIEW_H + FOOTER_H + MARGIN) * scale;
     (w.ceil() as i32, h.ceil() as i32)
 }
 
@@ -1178,6 +1265,7 @@ fn create() -> Result<()> {
             closing: false,
             height: INPUT_H + FOOTER_H,
             last_mouse: (i32::MIN, i32::MIN),
+            sub: None,
         };
         PALETTE.with(|cell| *cell.borrow_mut() = Some(palette));
         HWND_CELL.with(|cell| cell.set(Some(hwnd)));
@@ -1187,6 +1275,15 @@ fn create() -> Result<()> {
                 p.edit.set(&query);
             }
             p.search();
+            if let Some(id) = PENDING_COMMAND.with(|c| c.borrow_mut().take()) {
+                if let Some(item) = p.items.iter().find(|i| i.id == id).cloned() {
+                    p.enter_arg(&item);
+                    if let Some(arg) = &mut p.arg {
+                        arg.direct = true;
+                    }
+                    p.redraw();
+                }
+            }
             p.animate_open();
         });
         if test_noactivate() {
@@ -1215,6 +1312,7 @@ fn make_fonts(g: &Graphics) -> Result<Fonts> {
         search_icon: g.text_format(icons, 18.0, n, center)?,
         chip_icon: g.text_format(icons, 14.0, n, center)?,
         footer: g.text_format(text, 11.5, n, lead)?,
+        body: g.text_format(if g.has_font("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" }, 12.5, n, lead)?,
     };
     unsafe {
         for f in [&fonts.input, &fonts.title, &fonts.subtitle, &fonts.kind, &fonts.footer] {
@@ -1230,11 +1328,14 @@ fn make_fonts(g: &Graphics) -> Result<Fonts> {
         fonts.icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         fonts.search_icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         fonts.chip_icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fonts.body.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        fonts.body.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
     }
     Ok(fonts)
 }
 
 fn teardown() {
+    IMAGES.with(|m| m.borrow_mut().clear());
     let state = PALETTE.with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()));
     HWND_CELL.with(|c| c.set(None));
     window::set_palette_open(false);
@@ -1266,13 +1367,23 @@ impl Palette {
     fn target_height(&self) -> f32 {
         let rows = self.list_rows();
         let list = if rows > 0 { 2.0 * LIST_PAD + rows as f32 * ROW_H } else { 0.0 };
-        INPUT_H + list + FOOTER_H
+        // Reservado enquanto algum resultado tiver prévia: navegar não muda o tamanho.
+        let preview = if self.results.iter().any(|i| i.preview.is_some() || i.preview_text.is_some()) { PREVIEW_H } else { 0.0 };
+        INPUT_H + list + preview + FOOTER_H
+    }
+
+    /// Imagem do item selecionado, para o painel de prévia.
+    fn preview_path(&self) -> Option<&str> {
+        self.results.get(self.selected).and_then(|i| i.preview.as_deref())
     }
 
     fn search(&mut self) {
         if self.arg.as_ref().is_some_and(|a| a.list) {
             let arg = self.arg.as_ref().unwrap();
-            let children = self.items.iter().find(|i| i.id == arg.source).map(|i| i.children.clone()).unwrap_or_default();
+            let children = match &self.sub {
+                Some(sub) => sub.children.clone(),
+                None => self.items.iter().find(|i| i.id == arg.source).map(|i| i.children.clone()).unwrap_or_default(),
+            };
             let tokens: Vec<String> = fold(self.edit.text.trim()).split_whitespace().map(String::from).collect();
             self.results = if tokens.is_empty() {
                 children
@@ -1429,7 +1540,7 @@ impl Palette {
     }
 
     fn begin_close(&mut self) {
-        if self.closing {
+        if self.closing || DRAGGING.with(Cell::get) {
             return;
         }
         self.closing = true;
@@ -1470,6 +1581,8 @@ impl Palette {
     }
 
     fn redraw(&mut self) {
+        // O painel de prévia aparece/some com a seleção.
+        self.animate_size();
         let (g, surface, s) = (self.g.clone(), self.surface.clone(), self.scale);
         // Ícones de apps visíveis: pede os que faltam; prepara os bitmaps prontos.
         let icon_px = (28.0 * s).round() as u32;
@@ -1482,6 +1595,21 @@ impl Palette {
                         icons.insert(parsing.clone(), bitmap);
                     }
                 }
+            }
+        }
+        // Miniaturas e prévia (decodificadas uma vez por paleta aberta).
+        let thumb_px = (36.0 * s).round() as u32;
+        for item in &visible {
+            if let Icon::Image(path) = &item.icon {
+                if let Some(bitmap) = load_image(&g, path, thumb_px) {
+                    icons.insert(format!("img:{path}"), bitmap);
+                }
+            }
+        }
+        if let Some(path) = self.preview_path().map(str::to_string) {
+            let px = ((W - 32.0).max(PREVIEW_H) * s).round() as u32;
+            if let Some(bitmap) = load_image(&g, &path, px) {
+                icons.insert(format!("preview:{path}"), bitmap);
             }
         }
         let caret_x = std::cell::Cell::new(0.0f32);
@@ -1602,6 +1730,34 @@ impl Palette {
                         );
                     },
                 },
+                Icon::Image(path) => {
+                    let area = rect(ROW_X + 8.0, y + (ROW_H - 36.0) / 2.0, 36.0, 36.0);
+                    unsafe {
+                        brush.SetColor(&rgba(255, 255, 255, 0.06));
+                        dc.FillRoundedRectangle(
+                            &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: area, radiusX: 6.0, radiusY: 6.0 },
+                            &brush,
+                        );
+                    }
+                    if let Some(bitmap) = icons.get(&format!("img:{path}")) {
+                        draw_fit(dc, bitmap, area)?;
+                    }
+                }
+                Icon::Color([r, g, b, a]) => {
+                    let sw = rect(ROW_X + 12.0, y + (ROW_H - 28.0) / 2.0, 28.0, 28.0);
+                    let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: sw, radiusX: 8.0, radiusY: 8.0 };
+                    unsafe {
+                        // Base clara por baixo: cores translúcidas aparecem como tal.
+                        if *a < 255 {
+                            brush.SetColor(&rgba(230, 230, 230, 1.0));
+                            dc.FillRoundedRectangle(&rr, &brush);
+                        }
+                        brush.SetColor(&rgba(*r, *g, *b, *a as f32 / 255.0));
+                        dc.FillRoundedRectangle(&rr, &brush);
+                        brush.SetColor(&rgba(255, 255, 255, 0.25));
+                        dc.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+                    }
+                }
                 Icon::Glyph(glyph) => {
                     unsafe {
                         brush.SetColor(&rgba(255, 255, 255, if selected { 0.12 } else { 0.07 }));
@@ -1621,7 +1777,9 @@ impl Palette {
             }
             let kind_w = self.g.measure(&self.fonts.kind, &item.kind).min(150.0) + 4.0;
             let tx = ROW_X + 52.0;
-            let tw = W - tx - kind_w - 34.0;
+            // Variações ("Copiar como…"): seta à direita, que também abre com o clique.
+            let chevron = if self.arg.as_ref().is_some_and(|a| a.list) && !item.children.is_empty() { 18.0 } else { 0.0 };
+            let tw = W - tx - kind_w - 34.0 - chevron;
             let confirming = self.confirm.as_deref() == Some(item.id.as_str()) && selected;
             if item.subtitle.is_empty() && !confirming {
                 text(&self.fonts.title, &item.title, rect(tx, y, tw, ROW_H), rgba(255, 255, 255, 0.95));
@@ -1634,7 +1792,49 @@ impl Palette {
                 };
                 text(&self.fonts.subtitle, &sub, rect(tx, y + 25.0, tw, 18.0), color);
             }
-            text(&self.fonts.kind, &item.kind, rect(W - ROW_X - 16.0 - kind_w, y, kind_w, ROW_H), rgba(255, 255, 255, 0.42));
+            if chevron > 0.0 {
+                text(&self.fonts.title, "›", rect(W - ROW_X - 22.0, y - 1.0, 14.0, ROW_H), rgba(255, 255, 255, if selected { 0.75 } else { 0.4 }));
+            }
+            text(&self.fonts.kind, &item.kind, rect(W - ROW_X - 16.0 - chevron - kind_w, y, kind_w, ROW_H), rgba(255, 255, 255, 0.42));
+        }
+
+        // Painel de prévia do item selecionado, entre a lista e o rodapé.
+        let reserved = self.results.iter().any(|i| i.preview.is_some() || i.preview_text.is_some());
+        if reserved {
+            let top = self.target_height() - FOOTER_H - PREVIEW_H;
+            let area = rect(16.0, top + 4.0, W - 32.0, PREVIEW_H - 12.0);
+            let inner = rect(area.left + 12.0, area.top + 10.0, area.right - area.left - 24.0, area.bottom - area.top - 20.0);
+            unsafe {
+                brush.SetColor(&rgba(255, 255, 255, 0.05));
+                dc.FillRoundedRectangle(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: area, radiusX: 10.0, radiusY: 10.0 },
+                    &brush,
+                );
+            }
+            let selected = self.results.get(self.selected);
+            if let Some(bitmap) = self.preview_path().and_then(|p| icons.get(&format!("preview:{p}"))) {
+                draw_fit(dc, bitmap, inner)?;
+            } else if let Some(item) = selected {
+                let mut tx = inner.left;
+                // Cor: amostra grande ao lado do texto (os formatos).
+                if let Icon::Color([r, g, b, a]) = item.icon {
+                    let sw = rect(inner.left, inner.top, 120.0, inner.bottom - inner.top);
+                    let rr = windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: sw, radiusX: 8.0, radiusY: 8.0 };
+                    unsafe {
+                        if a < 255 {
+                            brush.SetColor(&rgba(230, 230, 230, 1.0));
+                            dc.FillRoundedRectangle(&rr, &brush);
+                        }
+                        brush.SetColor(&rgba(r, g, b, a as f32 / 255.0));
+                        dc.FillRoundedRectangle(&rr, &brush);
+                        brush.SetColor(&rgba(255, 255, 255, 0.25));
+                        dc.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+                    }
+                    tx = sw.right + 16.0;
+                }
+                let body = item.preview_text.as_deref().unwrap_or("");
+                text(&self.fonts.body, body, rect(tx, inner.top, inner.right - tx, inner.bottom - inner.top), rgba(255, 255, 255, 0.75));
+            }
         }
 
         // Rodapé.
@@ -1643,8 +1843,20 @@ impl Palette {
             brush.SetColor(&rgba(255, 255, 255, 0.06));
             dc.FillRectangle(&rect(16.0, fy, W - 32.0, 1.0), &brush);
         }
+        let draggable = self.results.get(self.selected).is_some_and(|i| i.file.is_some());
         let hint = if self.arg.as_ref().is_some_and(|a| a.list) {
-            if self.results.is_empty() { "Nada aqui   Esc voltar" } else { "↑↓ navegar   ↵ escolher   Esc voltar" }.to_string()
+            let esc = if self.arg.as_ref().is_some_and(|a| a.direct) { "Esc fechar" } else { "Esc voltar" };
+            if self.results.is_empty() {
+                format!("Nada aqui   {esc}")
+            } else if self.sub.is_some() {
+                "↑↓ navegar   ↵ copiar neste formato   ← voltar".to_string()
+            } else if self.results.get(self.selected).is_some_and(|i| !i.children.is_empty()) {
+                format!("↑↓ navegar   ↵ copiar   → outros formatos   {esc}")
+            } else if draggable {
+                format!("↑↓ navegar   ↵ escolher   arraste para soltar como arquivo   {esc}")
+            } else {
+                format!("↑↓ navegar   ↵ escolher   {esc}")
+            }
         } else if let Some(arg) = &self.arg {
             if arg.choices.len() > 1 { "↑↓ escolher destino   ↵ enviar   Esc voltar" } else { "↵ enviar   Esc voltar" }.to_string()
         } else if self.results.is_empty() {
@@ -1696,6 +1908,7 @@ impl Palette {
             placeholder,
             choices: item.choices.clone(),
             list,
+            direct: false,
             source: item.id.clone(),
             query: self.edit.text.clone(),
         });
@@ -1703,6 +1916,64 @@ impl Palette {
         self.edit.clear();
         self.input_scroll = 0.0;
         self.search();
+    }
+
+    /// O item selecionado tem variações e o → pode abri-las (caret no fim do filtro).
+    fn can_enter_sub(&self) -> bool {
+        self.sub.is_none()
+            && self.arg.as_ref().is_some_and(|a| a.list)
+            && self.edit.selection().is_none()
+            && self.edit.caret() == self.edit.text.len()
+            && self.results.get(self.selected).is_some_and(|i| !i.children.is_empty())
+    }
+
+    fn can_enter_sub_at_click(&self) -> bool {
+        self.sub.is_none()
+            && self.arg.as_ref().is_some_and(|a| a.list)
+            && self.results.get(self.selected).is_some_and(|i| !i.children.is_empty())
+    }
+
+    /// Abre "Copiar como…" do item selecionado.
+    fn enter_sub(&mut self) {
+        let Some(item) = self.results.get(self.selected).cloned() else { return };
+        let (Some(prev), Act::Plugin { plugin, command }) = (self.arg.clone(), &item.act) else { return };
+        if item.children.is_empty() || self.sub.is_some() {
+            return;
+        }
+        self.sub = Some(SubList {
+            children: item.children.clone(),
+            prev_arg: prev,
+            prev_query: self.edit.text.clone(),
+            prev_selected: self.selected,
+        });
+        self.arg = Some(ArgMode {
+            plugin: plugin.clone(),
+            command: command.clone(),
+            title: "Copiar como".into(),
+            glyph: "E8C8".into(),
+            placeholder: "Filtrar formatos…".into(),
+            choices: Vec::new(),
+            list: true,
+            direct: false,
+            source: item.id.clone(),
+            query: String::new(),
+        });
+        self.edit.clear();
+        self.input_scroll = 0.0;
+        self.search();
+    }
+
+    /// Volta das variações para a sublista, no mesmo item.
+    fn leave_sub(&mut self) {
+        let Some(sub) = self.sub.take() else { return };
+        self.arg = Some(sub.prev_arg);
+        self.edit.set(&sub.prev_query);
+        self.input_scroll = 0.0;
+        self.search();
+        if !self.results.is_empty() {
+            self.selected = sub.prev_selected.min(self.results.len() - 1);
+            self.move_selection(0);
+        }
     }
 
     /// Sai do modo argumento e volta à busca de antes.
@@ -1877,6 +2148,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return true;
                 }
                 match vk {
+                    VK_ESCAPE if p.sub.is_some() => p.leave_sub(),
+                    VK_BACK if p.sub.is_some() && p.edit.text.is_empty() => p.leave_sub(),
+                    VK_LEFT if p.sub.is_some() && p.edit.caret() == 0 && p.edit.selection().is_none() => p.leave_sub(),
+                    VK_RIGHT if p.can_enter_sub() => p.enter_sub(),
+                    VK_ESCAPE if p.arg.as_ref().is_some_and(|a| a.direct) => {
+                        if p.edit.text.is_empty() {
+                            p.begin_close();
+                        } else {
+                            p.edit.clear();
+                            p.input_scroll = 0.0;
+                            p.search();
+                        }
+                    }
                     VK_ESCAPE if p.arg.is_some() => p.leave_arg(),
                     VK_BACK if p.arg.is_some() && p.edit.text.is_empty() => p.leave_arg(),
                     VK_ESCAPE => {
@@ -1947,10 +2231,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
+            // Item com arquivo (imagem do histórico): arrastar leva o arquivo para outro app;
+            // um clique simples continua escolhendo o item.
+            let draggable = with_palette(|p| {
+                if p.closing {
+                    return None;
+                }
+                let index = p.row_at(x, y).or_else(|| p.in_preview(x, y).then_some(p.selected))?;
+                Some((index, p.results.get(index)?.file.clone()?))
+            })
+            .flatten();
+            if let Some((index, (path, name))) = draggable {
+                // Testes automatizados: sem o botão de verdade, não há arrasto.
+                let mut pt = POINT { x, y };
+                let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut pt);
+                if !test_noactivate() && DragDetect(hwnd, pt).as_bool() {
+                    with_palette(|p| {
+                        p.selected = index;
+                        p.redraw();
+                    });
+                    drag_file(hwnd, &path, name.as_deref());
+                    return LRESULT(0);
+                }
+            }
             with_palette(|p| {
                 if let Some(index) = p.row_at(x, y) {
                     p.selected = index;
-                    p.activate();
+                    // Clique na seta › abre as variações; no resto da linha, escolhe.
+                    let on_chevron = p.local(x, y).0 >= W - ROW_X - 44.0;
+                    if on_chevron && p.can_enter_sub_at_click() {
+                        p.enter_sub();
+                    } else {
+                        p.activate();
+                    }
                 } else if !p.inside_body(x, y) {
                     p.begin_close();
                 }
@@ -2004,6 +2317,14 @@ impl Palette {
         (0.0..=W).contains(&lx) && ly <= self.height
     }
 
+    /// Dentro do painel de prévia (imagem do item selecionado).
+    fn in_preview(&self, x: i32, y: i32) -> bool {
+        let (lx, ly) = self.local(x, y);
+        let has = self.results.get(self.selected).is_some_and(|i| i.preview.is_some() || i.preview_text.is_some());
+        let top = self.target_height() - FOOTER_H - PREVIEW_H;
+        has && (16.0..=W - 16.0).contains(&lx) && (top..top + PREVIEW_H).contains(&ly)
+    }
+
     fn row_at(&self, x: i32, y: i32) -> Option<usize> {
         let (lx, ly) = self.local(x, y);
         if !(0.0..=W).contains(&lx) || ly < INPUT_H + LIST_PAD {
@@ -2017,8 +2338,161 @@ impl Palette {
 #[allow(dead_code)]
 fn _unused(_: Arc<()>, _: POINT, _: RECT) {}
 
+
+/// Imagem de `path` decodificada até `px` (cache por paleta aberta; falha também fica
+/// guardada, para não tentar de novo a cada quadro).
+fn load_image(g: &Graphics, path: &str, px: u32) -> Option<windows::Win32::Graphics::Imaging::IWICBitmap> {
+    let key = (path.to_string(), px);
+    if let Some(hit) = IMAGES.with(|m| m.borrow().get(&key).cloned()) {
+        return hit;
+    }
+    let bitmap = std::fs::read(path).ok().and_then(|bytes| g.decode_image(&bytes, px).ok());
+    IMAGES.with(|m| m.borrow_mut().insert(key, bitmap.clone()));
+    bitmap
+}
+
+/// Desenha o bitmap inteiro dentro de `area`, centralizado e sem distorcer.
+fn draw_fit(
+    dc: &ID2D1DeviceContext,
+    bitmap: &windows::Win32::Graphics::Imaging::IWICBitmap,
+    area: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F,
+) -> Result<()> {
+    unsafe {
+        let (mut w, mut h) = (0u32, 0u32);
+        bitmap.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let (aw, ah) = (area.right - area.left, area.bottom - area.top);
+        // Em DIPs: o bitmap tem px do tamanho pedido; cabe na área mantendo a proporção.
+        let k = (aw / w as f32).min(ah / h as f32);
+        let (dw, dh) = (w as f32 * k, h as f32 * k);
+        let r = rect(area.left + (aw - dw) / 2.0, area.top + (ah - dh) / 2.0, dw, dh);
+        let b = dc.CreateBitmapFromWicBitmap(bitmap, None)?;
+        dc.DrawBitmap(&b, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+    }
+    Ok(())
+}
+
+/// "#RGB", "#RGBA", "#RRGGBB" ou "#RRGGBBAA".
+fn parse_hex_color(text: &str) -> Option<[u8; 4]> {
+    let hex = text.trim().strip_prefix('#')?;
+    let nib = |c: char| c.to_digit(16).map(|d| d as u8);
+    let chars: Vec<char> = hex.chars().collect();
+    let v: Vec<u8> = match chars.len() {
+        3 | 4 => chars.iter().map(|c| nib(*c).map(|d| d * 17)).collect::<Option<_>>()?,
+        6 | 8 => chars.chunks(2).map(|p| Some(nib(p[0])? * 16 + nib(p[1])?)).collect::<Option<_>>()?,
+        _ => return None,
+    };
+    Some([v[0], v[1], v[2], *v.get(3).unwrap_or(&255)])
+}
+
+// --- Arrastar arquivos -----------------------------------------------------------------------
+
+/// Cópias arrastadas: o destino recebe uma cópia com nome amigável, nunca o arquivo do plugin
+/// (soltar na mesma unidade moveria o original). A pasta é limpa ao abrir e ao fechar a ilha.
+fn drag_dir() -> PathBuf {
+    crate::config::Config::data_dir().join("cache").join("drag")
+}
+
+pub fn clear_drag_dir() {
+    let _ = std::fs::remove_dir_all(drag_dir());
+}
+
+/// Nome válido no Windows (sem `\ / : * ? " < > |` nem ponto/espaço no fim).
+fn safe_file_name(name: &str) -> String {
+    let clean: String =
+        name.chars().map(|c| if (c as u32) < 32 || "\\/:*?\"<>|".contains(c) { '-' } else { c }).collect();
+    clean.trim().trim_end_matches(['.', ' ']).to_string()
+}
+
+fn drag_copy(src: &std::path::Path, name: Option<&str>) -> Option<PathBuf> {
+    let dir = drag_dir();
+    // Cópias de arrastos antigos (o destino já leu): não acumulam.
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    std::fs::create_dir_all(&dir).ok()?;
+    let name = name
+        .map(safe_file_name)
+        .filter(|n| !n.is_empty())
+        .or_else(|| src.file_name().map(|n| n.to_string_lossy().into_owned()))?;
+    let dst = dir.join(name);
+    std::fs::copy(src, &dst).ok()?;
+    Some(dst)
+}
+
+/// Objeto de dados do Shell para um arquivo (CF_HDROP e afins, com a miniatura do arrasto).
+unsafe fn file_data_object(path: &std::path::Path) -> Result<windows::Win32::System::Com::IDataObject> {
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+    item.BindToHandler(None, &windows::Win32::UI::Shell::BHID_DataObject)
+}
+
+/// Arrasta (uma cópia de) `path`. A paleta some durante o arrasto, para não cobrir o destino,
+/// e fecha no fim.
+unsafe fn drag_file(hwnd: HWND, path: &str, name: Option<&str>) {
+    let Some(copy) = drag_copy(std::path::Path::new(path), name) else {
+        eprintln!("paleta: não deu para preparar o arquivo do arrasto");
+        return;
+    };
+    let data = match file_data_object(&copy) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("paleta: arrasto indisponível: {e:?}");
+            return;
+        }
+    };
+    DRAGGING.with(|d| d.set(true));
+    let _ = ShowWindow(hwnd, SW_HIDE);
+    let result = windows::Win32::UI::Shell::SHDoDragDrop(
+        Some(hwnd),
+        &data,
+        None::<&windows::Win32::System::Ole::IDropSource>,
+        windows::Win32::System::Ole::DROPEFFECT_COPY,
+    );
+    DRAGGING.with(|d| d.set(false));
+    match result {
+        Ok(effect) => eprintln!("paleta: arrasto terminou (efeito {})", effect.0),
+        Err(e) => eprintln!("paleta: arrasto falhou: {e:?}"),
+    }
+    let _ = DestroyWindow(hwnd);
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nomes_de_arquivo_arrastado() {
+        assert_eq!(super::safe_file_name("Imagem 2026-12-19 14.32.05.png"), "Imagem 2026-12-19 14.32.05.png");
+        assert_eq!(super::safe_file_name("a/b:c*?.png"), "a-b-c--.png");
+        assert_eq!(super::safe_file_name(" nome. "), "nome");
+    }
+
+    #[test]
+    fn objeto_de_dados_tem_o_arquivo() {
+        use windows::Win32::System::Com::*;
+        use windows::Win32::System::Ole::CF_HDROP;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let dir = std::env::temp_dir().join(format!("island-drag-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("teste.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n").unwrap();
+        let data = unsafe { super::file_data_object(&file) }.expect("objeto de dados");
+        let fmt = FORMATETC {
+            cfFormat: CF_HDROP.0,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        assert!(unsafe { data.QueryGetData(&fmt) }.is_ok(), "o destino recebe a lista de arquivos (CF_HDROP)");
+        drop(data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn premultiply_straight_alpha() {
         // Azul cheio com alfa 64 (borda): vira azul ~64.
@@ -2045,6 +2519,7 @@ mod tests {
             placeholder: "O que precisa fazer?".into(),
             choices: Vec::new(),
             list: false,
+            direct: false,
             source: String::new(),
             query: "todo".into(),
         };

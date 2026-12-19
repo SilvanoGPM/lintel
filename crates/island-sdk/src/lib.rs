@@ -151,6 +151,15 @@ pub enum SettingKind {
         #[serde(default)]
         pick: Option<String>,
     },
+    /// Atalho de teclado global para um comando do plugin (valor: "Win+V", "" = nenhum). A
+    /// ilha registra e grava o atalho (na página do plugin e na de Atalhos); ao apertar, abre
+    /// o comando na paleta (com sublista ou texto) ou o executa. Combinações com Win que o
+    /// Windows reserva (como Win+V) também valem: a ilha as captura antes dele.
+    Hotkey {
+        command: String,
+        #[serde(default)]
+        default: String,
+    },
 }
 
 fn one() -> f64 {
@@ -169,7 +178,9 @@ impl SettingDef {
             SettingKind::Slider { default, .. } => json!(default),
             SettingKind::Choice { default, .. } | SettingKind::Select { default, .. } => json!(default),
             SettingKind::Multi { default, .. } => json!(default),
-            SettingKind::Text { default, .. } | SettingKind::Path { default, .. } => json!(default),
+            SettingKind::Text { default, .. } | SettingKind::Path { default, .. } | SettingKind::Hotkey { default, .. } => {
+                json!(default)
+            }
             SettingKind::List { .. } => json!([]),
             SettingKind::Button { .. } => Value::Null,
         }
@@ -315,6 +326,28 @@ pub struct Command {
     /// Importante para o usuário (ex.: script ou favorito fixado): a paleta o põe à frente.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
+    /// Miniatura no lugar do ícone: caminho de uma imagem (PNG, JPG…).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Imagem maior mostrada abaixo da lista quando o item está selecionado.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+    /// Texto mostrado no painel de prévia (várias linhas) quando não há imagem.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_text: Option<String>,
+    /// Amostra de cor no lugar do ícone ("#RRGGBB" ou "#RRGGBBAA").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Rótulo à direita na paleta (no lugar do nome do plugin), ex.: "Cor", "Link".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// Arquivo que dá para arrastar da paleta para outro app (Explorer, navegador, chat…).
+    /// A paleta arrasta uma cópia, então o original nunca é movido.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Nome da cópia arrastada (ex.: "Imagem 2026-12-19 14.32.05.png"); sem ele, o do arquivo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
 }
 
 impl Command {
@@ -330,6 +363,13 @@ impl Command {
             choices: Vec::new(),
             children: Vec::new(),
             pinned: false,
+            image: None,
+            preview: None,
+            preview_text: None,
+            color: None,
+            tag: None,
+            file: None,
+            file_name: None,
         }
     }
     pub fn subtitle(mut self, s: impl Into<String>) -> Self {
@@ -355,6 +395,33 @@ impl Command {
     /// Comando que recebe um texto digitado na paleta (placeholder do campo).
     pub fn input(mut self, placeholder: impl Into<String>) -> Self {
         self.input = Some(placeholder.into());
+        self
+    }
+    pub fn image(mut self, path: impl Into<String>) -> Self {
+        self.image = Some(path.into());
+        self
+    }
+    /// Arquivo arrastável da paleta (`name` = nome da cópia solta no destino).
+    pub fn file(mut self, path: impl Into<String>, name: Option<String>) -> Self {
+        self.file = Some(path.into());
+        self.file_name = name;
+        self
+    }
+    pub fn preview(mut self, path: impl Into<String>) -> Self {
+        self.preview = Some(path.into());
+        self
+    }
+    /// Texto no painel de prévia (quando não há imagem).
+    pub fn preview_text(mut self, text: impl Into<String>) -> Self {
+        self.preview_text = Some(text.into());
+        self
+    }
+    pub fn color(mut self, color: impl Into<String>) -> Self {
+        self.color = Some(color.into());
+        self
+    }
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.tag = Some(tag.into());
         self
     }
     /// Sublista (ver [`Command::children`]).

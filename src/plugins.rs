@@ -88,6 +88,19 @@ struct Proc {
     started: Instant,
 }
 
+/// Atalho de teclado declarado por um plugin.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginHotkey {
+    pub plugin: String,
+    pub plugin_name: String,
+    pub key: String,
+    pub command: String,
+    pub title: String,
+    pub description: String,
+    /// "Win+V", ou "" sem atalho.
+    pub value: String,
+}
+
 pub struct Slot {
     pub manifest: Manifest,
     pub dir: PathBuf,
@@ -673,6 +686,28 @@ impl Host {
         }
         content.right = right;
         content
+    }
+
+    /// Atalhos (`SettingKind::Hotkey`) dos plugins rodando, com o valor gravado.
+    pub fn hotkey_defs(&self) -> Vec<PluginHotkey> {
+        let mut out = Vec::new();
+        for slot in self.slots.iter().filter(|s| s.proc.is_some()) {
+            for def in &slot.manifest.settings {
+                if let island_sdk::SettingKind::Hotkey { command, default } = &def.kind {
+                    let value = slot.settings.get(&def.key).and_then(Value::as_str).unwrap_or(default).to_string();
+                    out.push(PluginHotkey {
+                        plugin: slot.id().to_string(),
+                        plugin_name: slot.manifest.name.clone(),
+                        key: def.key.clone(),
+                        command: command.clone(),
+                        title: def.title.clone(),
+                        description: def.description.clone(),
+                        value,
+                    });
+                }
+            }
+        }
+        out
     }
 
     /// Comandos de todos os plugins rodando, com o dono.

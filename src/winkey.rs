@@ -1,18 +1,24 @@
-//! A tecla Win sozinha como atalho (da ilha ou da paleta).
+//! A tecla Win sozinha como atalho (da ilha ou da paleta), e combinações com Win que o
+//! Windows reserva para si (Win+V, Win+E…), que `RegisterHotKey` recusa.
 //!
 //! `RegisterHotKey` não aceita um modificador sozinho, então isto usa um gancho de teclado de
 //! baixo nível: a Win apertada e solta sem nenhuma outra tecla no meio dispara o atalho. Para
 //! o menu Iniciar não abrir, a Win solta de verdade é engolida e, no lugar dela, vão uma tecla
 //! neutra (sem função, 0xE8) e uma Win solta sintética: o Windows vê uma "combinação" e não
 //! abre o menu. Win+E, Win+D, Win+Shift+S… passam intactas.
+//!
+//! Combinação capturada: a tecla principal (descida, repetições e subida) é engolida com os
+//! modificadores exatos apertados, e a mesma tecla neutra vai no lugar, para a Win (ou Alt)
+//! solta depois não abrir o menu Iniciar (ou a barra de menus).
 
 use std::cell::Cell;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_LWIN, VK_RWIN,
+    GetAsyncKeyState, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, PostMessageW, SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
@@ -57,10 +63,78 @@ impl TapDetector {
     }
 }
 
+/// Combinação capturada pelo gancho.
+#[derive(Clone, Copy, Debug)]
+struct Combo {
+    hwnd: HWND,
+    id: i32,
+    modifiers: HOT_KEY_MODIFIERS,
+    key: VIRTUAL_KEY,
+}
+
 thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static TARGET: Cell<Option<(HWND, i32)>> = const { Cell::new(None) };
     static DETECTOR: Cell<TapDetector> = Cell::new(TapDetector::default());
+    static COMBOS: std::cell::RefCell<Vec<Combo>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Tecla principal de uma combinação capturada, ainda apertada (engole repetições e a subida).
+    static HELD: Cell<Option<VIRTUAL_KEY>> = const { Cell::new(None) };
+}
+
+fn ensure_hook() -> bool {
+    if HOOK.with(Cell::get).is_some() {
+        return true;
+    }
+    let hook =
+        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(None).ok().map(|m| m.into()), 0) };
+    match hook {
+        Ok(h) => {
+            HOOK.with(|c| c.set(Some(h)));
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Sem Win sozinha nem combinações, o gancho sai (não fica vendo toda tecla à toa).
+fn unhook_if_idle() {
+    if TARGET.with(Cell::get).is_none() && COMBOS.with(|c| c.borrow().is_empty()) {
+        unhook();
+    }
+}
+
+/// Captura (`on`) ou solta a combinação `modifiers`+`key` para o atalho `id`. `false` se o
+/// gancho não pôde ser instalado.
+pub fn set_combo(hwnd: HWND, id: i32, modifiers: HOT_KEY_MODIFIERS, key: VIRTUAL_KEY, on: bool) -> bool {
+    COMBOS.with(|c| c.borrow_mut().retain(|x| x.id != id));
+    if !on {
+        unhook_if_idle();
+        return true;
+    }
+    if !ensure_hook() {
+        return false;
+    }
+    COMBOS.with(|c| c.borrow_mut().push(Combo { hwnd, id, modifiers, key }));
+    true
+}
+
+/// Modificadores apertados agora (lado esquerdo ou direito).
+fn modifiers_down() -> HOT_KEY_MODIFIERS {
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
+    let mut m = HOT_KEY_MODIFIERS(0);
+    if down(VK_CONTROL) {
+        m |= MOD_CONTROL;
+    }
+    if down(VK_MENU) {
+        m |= MOD_ALT;
+    }
+    if down(VK_SHIFT) {
+        m |= MOD_SHIFT;
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        m |= MOD_WIN;
+    }
+    m
 }
 
 /// Liga (`on`) ou desliga a Win sozinha para o atalho `id` (mandado como `WM_HOTKEY` para
@@ -71,21 +145,15 @@ pub fn set(hwnd: HWND, id: i32, on: bool) -> bool {
     if !on {
         if current.is_some_and(|(_, t)| t == id) {
             TARGET.with(|t| t.set(None));
-            unhook();
+            unhook_if_idle();
         }
         return true;
     }
     if current.is_some_and(|(_, t)| t != id) {
         return false;
     }
-    if HOOK.with(Cell::get).is_none() {
-        let hook = unsafe {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook_proc), GetModuleHandleW(None).ok().map(|m| m.into()), 0)
-        };
-        match hook {
-            Ok(h) => HOOK.with(|c| c.set(Some(h))),
-            Err(_) => return false,
-        }
+    if !ensure_hook() {
+        return false;
     }
     DETECTOR.with(|d| d.set(TapDetector::default()));
     TARGET.with(|t| t.set(Some((hwnd, id))));
@@ -119,6 +187,33 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     let vk = VIRTUAL_KEY(info.vkCode as u16);
     let win = vk == VK_LWIN || vk == VK_RWIN;
     let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+    let mut held = HELD.with(Cell::get);
+    let step = COMBOS.with(|c| {
+        let keys: Vec<(HOT_KEY_MODIFIERS, VIRTUAL_KEY)> = c.borrow().iter().map(|x| (x.modifiers, x.key)).collect();
+        // Os modificadores só são lidos quando uma tecla de combinação desce.
+        combo_step(&mut held, &keys, vk, down, || modifiers_down())
+    });
+    HELD.with(|h| h.set(held));
+    match step {
+        ComboStep::Pass => {}
+        ComboStep::Swallow => return LRESULT(1),
+        ComboStep::Fire(index) => {
+            let Some(combo) = COMBOS.with(|c| c.borrow().get(index).copied()) else { return LRESULT(1) };
+            let mods = combo.modifiers;
+            // A tecla neutra conta como "outra tecla" para a Win (sem menu Iniciar) e para a
+            // Alt (sem barra de menus) quando elas forem soltas.
+            if mods.0 & (MOD_WIN.0 | MOD_ALT.0) != 0 {
+                let inputs = [key_input(MASK_KEY, KEYBD_EVENT_FLAGS(0)), key_input(MASK_KEY, KEYEVENTF_KEYUP)];
+                unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+            }
+            // Para o toque na Win: houve outra tecla no meio.
+            let mut detector = DETECTOR.with(Cell::get);
+            detector.event(false, true);
+            DETECTOR.with(|d| d.set(detector));
+            let _ = unsafe { PostMessageW(Some(combo.hwnd), WM_HOTKEY, WPARAM(combo.id as usize), LPARAM(0)) };
+            return LRESULT(1);
+        }
+    }
     let mut detector = DETECTOR.with(Cell::get);
     let tap = detector.event(win, down);
     DETECTOR.with(|d| d.set(detector));
@@ -141,9 +236,67 @@ unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
+/// O que fazer com uma tecla, quanto às combinações capturadas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ComboStep {
+    /// Segue para o Windows.
+    Pass,
+    /// Engolida (repetição ou subida da tecla de uma combinação disparada).
+    Swallow,
+    /// Combinação `combos[i]` disparada (a tecla é engolida).
+    Fire(usize),
+}
+
+/// Só o estado, sem Windows (para os testes). `held`: a tecla principal da combinação
+/// disparada, engolida até subir. Os modificadores precisam ser exatamente os da combinação
+/// (Win+Shift+V não dispara Win+V).
+fn combo_step(
+    held: &mut Option<VIRTUAL_KEY>,
+    combos: &[(HOT_KEY_MODIFIERS, VIRTUAL_KEY)],
+    vk: VIRTUAL_KEY,
+    down: bool,
+    mods: impl FnOnce() -> HOT_KEY_MODIFIERS,
+) -> ComboStep {
+    if *held == Some(vk) {
+        if !down {
+            *held = None;
+        }
+        return ComboStep::Swallow;
+    }
+    if !down || !combos.iter().any(|(_, k)| *k == vk) {
+        return ComboStep::Pass;
+    }
+    let mods = mods();
+    match combos.iter().position(|(m, k)| *k == vk && *m == mods) {
+        Some(i) => {
+            *held = Some(vk);
+            ComboStep::Fire(i)
+        }
+        None => ComboStep::Pass,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::TapDetector;
+    use super::{combo_step, ComboStep, TapDetector};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_SHIFT, MOD_WIN, VK_A, VK_V};
+
+    #[test]
+    fn win_v_capturado() {
+        let combos = [(MOD_WIN, VK_V)];
+        let mut held = None;
+        // Win+V: dispara, engole repetições e a subida.
+        assert_eq!(combo_step(&mut held, &combos, VK_V, true, || MOD_WIN), ComboStep::Fire(0));
+        assert_eq!(combo_step(&mut held, &combos, VK_V, true, || MOD_WIN), ComboStep::Swallow);
+        assert_eq!(combo_step(&mut held, &combos, VK_V, false, || MOD_WIN), ComboStep::Swallow);
+        assert_eq!(held, None);
+        // Win+Shift+V e V sozinho passam.
+        assert_eq!(combo_step(&mut held, &combos, VK_V, true, || MOD_WIN | MOD_SHIFT), ComboStep::Pass);
+        assert_eq!(combo_step(&mut held, &combos, VK_V, false, || MOD_WIN | MOD_SHIFT), ComboStep::Pass);
+        assert_eq!(combo_step(&mut held, &combos, VK_V, true, || Default::default()), ComboStep::Pass);
+        // Outra tecla nem lê os modificadores.
+        assert_eq!(combo_step(&mut held, &combos, VK_A, true, || panic!("não deveria ler")), ComboStep::Pass);
+    }
 
     #[test]
     fn tap_alone() {

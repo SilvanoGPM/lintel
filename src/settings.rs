@@ -249,6 +249,8 @@ enum Field {
     PluginRemove(u16),
     PluginRestart(u16),
     PluginLog(u16),
+    /// Atalho de plugin na página de Atalhos (índice em `window::plugin_hotkeys()`).
+    PluginHotkey(u16),
     /// Configuração `i` do plugin da página.
     Setting(u16),
     /// Campo `i` do item da página.
@@ -290,6 +292,7 @@ impl Field {
             Field::Blur => "\u{E81E}",
             Field::Animation => "\u{E945}",
             Field::PaletteHotkey => "\u{E721}",
+            Field::PluginHotkey(_) => "\u{E765}",
             Field::InstallPlugin => "\u{E896}",
             Field::RestartPlugins => "\u{E72C}",
             _ => return None,
@@ -311,6 +314,7 @@ impl Field {
             Field::ItemUp(a, b) => 9 << 32 | pair(a, b),
             Field::ItemRemove(a, b) => 10 << 32 | pair(a, b),
             Field::ListAdd(i) => 11 << 32 | i as u64,
+            Field::PluginHotkey(i) => 12 << 32 | i as u64,
             // Os demais: a posição na lista (estável o bastante para animações).
             other => {
                 let simple = [
@@ -334,6 +338,26 @@ enum HotkeyKind {
     Toggle,
     Palette,
     Pin,
+    /// Atalho de plugin: índice em `window::plugin_hotkeys()`.
+    Plugin(u16),
+}
+
+/// Combinação gravada agora para o atalho `kind`.
+fn hotkey_of(kind: HotkeyKind) -> Option<Hotkey> {
+    match kind {
+        HotkeyKind::Toggle => window::config().and_then(|c| c.toggle_hotkey),
+        HotkeyKind::Palette => window::config().and_then(|c| c.palette_hotkey),
+        HotkeyKind::Pin => window::config().and_then(|c| c.pin_hotkey),
+        HotkeyKind::Plugin(i) => window::plugin_hotkeys().get(i as usize).and_then(|(d, _)| Hotkey::parse(&d.value)),
+    }
+}
+
+/// Suspende (gravando um atalho novo) ou devolve todos os atalhos.
+fn suspend_all_hotkeys(suspend: bool) {
+    window::suspend_hotkey(suspend);
+    window::suspend_palette_hotkey(suspend);
+    window::suspend_pin_hotkey(suspend);
+    window::suspend_plugin_hotkeys(suspend);
 }
 
 /// Seletor de arquivo/pasta pendente (abre fora do empréstimo do estado: é modal).
@@ -808,7 +832,8 @@ fn setting_row(field: Field, def: &SettingDef, value: &Value) -> Row {
             }
         }
         SettingKind::Button { label, .. } => Control::Button(label.clone()),
-        SettingKind::List { .. } => Control::None,
+        // A página do plugin troca pelo controle de atalho (precisa do índice registrado).
+        SettingKind::List { .. } | SettingKind::Hotkey { .. } => Control::None,
     };
     Row { field, title: def.title.clone(), desc: def.description.clone(), warn: false, control, enabled: true }
 }
@@ -1058,11 +1083,8 @@ fn teardown() {
     window::set_preview(false);
     if let Some(state) = state {
         if state.recording {
-            match state.rec_kind {
-                HotkeyKind::Toggle => window::suspend_hotkey(false),
-                HotkeyKind::Palette => window::suspend_palette_hotkey(false),
-                HotkeyKind::Pin => window::suspend_pin_hotkey(false),
-            }
+            // Gravando ao fechar: todos os atalhos voltam (todos foram suspensos).
+            suspend_all_hotkeys(false);
         }
         if let Some(icon) = state.icon {
             unsafe {
@@ -1633,11 +1655,7 @@ impl Settings {
             Control::Text { browse, .. } => if *browse { 300.0 + 108.0 } else { 340.0 },
             Control::Hotkey(kind) => {
                 // Teclas + "Remover" + "Alterar", como `paint_hotkey` desenha.
-                let current = window::config().and_then(|c| match kind {
-                    HotkeyKind::Toggle => c.toggle_hotkey,
-                    HotkeyKind::Palette => c.palette_hotkey,
-                    HotkeyKind::Pin => c.pin_hotkey,
-                });
+                let current = hotkey_of(*kind);
                 let keys: f32 = match current {
                     Some(h) => h
                         .parts()
@@ -1828,12 +1846,21 @@ impl Settings {
         r.left
     }
 
+    /// Descrição de uma linha de atalho: gravando, erro, em uso por outro programa ou normal.
+    fn hotkey_desc(&self, kind: HotkeyKind, registered: bool, normal: &str) -> (String, bool) {
+        if self.recording && self.rec_kind == kind {
+            ("Pressione a combinação. Esc cancela.".to_string(), false)
+        } else if let Some((_, error)) = self.hotkey_error.as_ref().filter(|(k, _)| *k == kind) {
+            (error.clone(), true)
+        } else if !registered {
+            ("Esta combinação está em uso (por outro programa ou outro atalho da ilha): escolha outra.".to_string(), true)
+        } else {
+            (normal.to_string(), false)
+        }
+    }
+
     fn paint_hotkey(&mut self, p: &Painter, kind: HotkeyKind, x1: f32, cy: f32, dt: f32) {
-        let current = window::config().and_then(|c| match kind {
-            HotkeyKind::Toggle => c.toggle_hotkey,
-            HotkeyKind::Palette => c.palette_hotkey,
-            HotkeyKind::Pin => c.pin_hotkey,
-        });
+        let current = hotkey_of(kind);
         let recording = self.recording && self.rec_kind == kind;
         let mut left = if recording {
             self.paint_button(p, Hit::HotkeyChange(kind), "Cancelar", x1, cy, true)
@@ -1931,18 +1958,7 @@ impl Settings {
                 row(Field::VisibleWhilePlaying, "Visível enquanto toca mídia", "Fica à vista enquanto uma música ou um vídeo estiver tocando.", Control::Toggle(c.visible_while_playing)),
             ],
             Page::Shortcut => {
-                let describe = |kind: HotkeyKind, registered: bool, normal: &str| {
-                    if self.recording && self.rec_kind == kind {
-                        ("Pressione a combinação. Esc cancela.".to_string(), false)
-                    } else if let Some((k, error)) = self.hotkey_error.as_ref().filter(|(k, _)| *k == kind) {
-                        let _ = k;
-                        (error.clone(), true)
-                    } else if !registered {
-                        ("Outro programa já usa esta combinação: escolha outra.".to_string(), true)
-                    } else {
-                        (normal.to_string(), false)
-                    }
-                };
+                let describe = |kind: HotkeyKind, registered: bool, normal: &str| self.hotkey_desc(kind, registered, normal);
                 let toggle_registered = window::hotkey_registered() || c.toggle_hotkey.is_none();
                 let palette_registered = window::palette_hotkey_registered() || c.palette_hotkey.is_none();
                 let (desc, warn) = describe(HotkeyKind::Toggle, toggle_registered, "Abre e fecha a ilha de qualquer lugar.");
@@ -1958,7 +1974,7 @@ impl Settings {
                     "Alterna “Sempre visível”: a ilha fica à vista ou volta a se esconder.",
                 );
                 let has_hotkey = c.toggle_hotkey.is_some();
-                vec![
+                let mut rows = vec![
                     Row { field: Field::Hotkey, title: "Atalho da ilha".into(), desc, warn, control: Control::Hotkey(HotkeyKind::Toggle), enabled: true },
                     Row {
                         field: Field::PaletteHotkey,
@@ -1976,6 +1992,8 @@ impl Settings {
                         control: Control::Hotkey(HotkeyKind::Pin),
                         enabled: true,
                     },
+                ];
+                rows.extend(vec![
                     Row {
                         enabled: has_hotkey,
                         ..row(Field::HotkeyAction, "Com a ilha aberta, o atalho", "Alternar: abre e fecha. Só abrir: nunca fecha a ilha.", segments(HotkeyAction::ALL.iter().map(|a| a.label()).collect(), c.hotkey_action.index()))
@@ -1988,7 +2006,15 @@ impl Settings {
                         enabled: has_hotkey,
                         ..row(Field::AutoClose, "Fechar sozinha", "Se o mouse não passar por ela (também fecha ao trocar de app).", slider(Field::AutoClose, c.hotkey_auto_close_s as f32, 0.0, AUTO_CLOSE_MAX as f32, 1.0))
                     },
-                ]
+                ]);
+                // Atalhos dos plugins ligados (o mesmo da página de cada plugin).
+                for (i, (def, registered)) in window::plugin_hotkeys().into_iter().enumerate() {
+                    let kind = HotkeyKind::Plugin(i as u16);
+                    let normal = if def.description.is_empty() { def.plugin_name.clone() } else { format!("{} · {}", def.plugin_name, def.description) };
+                    let (desc, warn) = describe(kind, registered, &normal);
+                    rows.push(Row { field: Field::PluginHotkey(i as u16), title: def.title, desc, warn, control: Control::Hotkey(kind), enabled: true });
+                }
+                rows
             }
             Page::Position => vec![
                 row(Field::Monitor, "Monitor", "Em qual tela a ilha fica.", Control::Cycle(self.monitor_label(&c.monitor))),
@@ -2103,6 +2129,25 @@ impl Settings {
                         enabled: true,
                     });
                 }
+                continue;
+            }
+            if let SettingKind::Hotkey { .. } = &def.kind {
+                let found = window::plugin_hotkeys().into_iter().enumerate().find(|(_, (d, _))| d.plugin == info.id && d.key == def.key);
+                rows.push(match found {
+                    Some((i, (_, registered))) => {
+                        let kind = HotkeyKind::Plugin(i as u16);
+                        let (desc, warn) = self.hotkey_desc(kind, registered, &def.description);
+                        Row { field: Field::Setting(si), title: def.title.clone(), desc, warn, control: Control::Hotkey(kind), enabled: true }
+                    }
+                    None => Row {
+                        field: Field::Setting(si),
+                        title: def.title.clone(),
+                        desc: "Ligue o plugin para definir o atalho.".into(),
+                        warn: false,
+                        control: Control::None,
+                        enabled: false,
+                    },
+                });
                 continue;
             }
             rows.push(setting_row(Field::Setting(si), def, &value));
@@ -2348,10 +2393,21 @@ impl Settings {
             Hit::HotkeyClear(kind) => {
                 self.hotkey_error = None;
                 match kind {
-                    HotkeyKind::Toggle => window::try_set_hotkey(None),
-                    HotkeyKind::Palette => window::try_set_palette_hotkey(None),
-                    HotkeyKind::Pin => window::try_set_pin_hotkey(None),
-                };
+                    HotkeyKind::Toggle => {
+                        window::try_set_hotkey(None);
+                    }
+                    HotkeyKind::Palette => {
+                        window::try_set_palette_hotkey(None);
+                    }
+                    HotkeyKind::Pin => {
+                        window::try_set_pin_hotkey(None);
+                    }
+                    HotkeyKind::Plugin(i) => {
+                        if let Err(e) = window::try_set_plugin_hotkey(i as usize, None) {
+                            self.hotkey_error = Some((kind, e));
+                        }
+                    }
+                }
             }
             Hit::Slider(_) => {}
         }
@@ -2678,9 +2734,7 @@ impl Settings {
     fn start_recording(&mut self, kind: HotkeyKind) {
         self.rec_kind = kind;
         // Sem isto, pressionar o atalho atual o dispararia em vez de gravá-lo.
-        window::suspend_hotkey(true);
-        window::suspend_palette_hotkey(true);
-        window::suspend_pin_hotkey(true);
+        suspend_all_hotkeys(true);
         REC_MODS.with(|m| m.set(0));
         REC_DONE.with(|d| d.set(false));
         let hook = unsafe {
@@ -2693,9 +2747,7 @@ impl Settings {
                 self.hotkey_error = None;
             }
             Err(_) => {
-                window::suspend_hotkey(false);
-                window::suspend_palette_hotkey(false);
-                window::suspend_pin_hotkey(false);
+                suspend_all_hotkeys(false);
                 self.hotkey_error = Some((kind, "Não foi possível gravar o teclado agora.".to_string()));
             }
         }
@@ -2715,9 +2767,7 @@ impl Settings {
             REC_DONE.with(|d| d.set(true));
         }
         if cancel {
-            window::suspend_hotkey(false);
-            window::suspend_palette_hotkey(false);
-            window::suspend_pin_hotkey(false);
+            suspend_all_hotkeys(false);
         }
     }
 
@@ -2746,25 +2796,48 @@ impl Settings {
         let kind = self.rec_kind;
         self.stop_recording(false);
         // Só o atalho gravado muda; o outro volta como estava.
-        let ok = match kind {
-            HotkeyKind::Toggle => {
-                window::suspend_palette_hotkey(false);
-                window::suspend_pin_hotkey(false);
-                window::try_set_hotkey(Some(hotkey))
-            }
-            HotkeyKind::Palette => {
-                window::suspend_hotkey(false);
-                window::suspend_pin_hotkey(false);
-                window::try_set_palette_hotkey(Some(hotkey))
-            }
-            HotkeyKind::Pin => {
-                window::suspend_hotkey(false);
-                window::suspend_palette_hotkey(false);
-                window::try_set_pin_hotkey(Some(hotkey))
+        // Devolve os outros atalhos antes de gravar este (o conflito com eles é conferido).
+        if !matches!(kind, HotkeyKind::Toggle) {
+            window::suspend_hotkey(false);
+        }
+        if !matches!(kind, HotkeyKind::Palette) {
+            window::suspend_palette_hotkey(false);
+        }
+        if !matches!(kind, HotkeyKind::Pin) {
+            window::suspend_pin_hotkey(false);
+        }
+        window::suspend_plugin_hotkeys(false);
+        let in_use = |owner: &str| format!("{hotkey} já é {owner}. Tente outra.");
+        let island_owner = |c: &crate::config::Config| -> Option<&'static str> {
+            [
+                (HotkeyKind::Toggle, c.toggle_hotkey, "o atalho da ilha"),
+                (HotkeyKind::Palette, c.palette_hotkey, "o atalho da paleta"),
+                (HotkeyKind::Pin, c.pin_hotkey, "o atalho de fixar"),
+            ]
+            .into_iter()
+            .find(|(k, h, _)| *k != kind && *h == Some(hotkey))
+            .map(|(_, _, name)| name)
+        };
+        let plugin_owner = window::plugin_hotkeys()
+            .into_iter()
+            .enumerate()
+            .find(|(i, (d, _))| HotkeyKind::Plugin(*i as u16) != kind && Hotkey::parse(&d.value) == Some(hotkey))
+            .map(|(_, (d, _))| format!("“{}” ({})", d.title, d.plugin_name));
+        let config = window::config().unwrap_or_default();
+        let conflict = island_owner(&config).map(str::to_string).or(plugin_owner);
+        let result = match (kind, conflict) {
+            (_, Some(owner)) => Err(in_use(&owner)),
+            (HotkeyKind::Plugin(i), None) => window::try_set_plugin_hotkey(i as usize, Some(hotkey)),
+            (k, None) => {
+                let ok = match k {
+                    HotkeyKind::Toggle => window::try_set_hotkey(Some(hotkey)),
+                    HotkeyKind::Palette => window::try_set_palette_hotkey(Some(hotkey)),
+                    _ => window::try_set_pin_hotkey(Some(hotkey)),
+                };
+                if ok { Ok(()) } else { Err(format!("{hotkey} já é usado pelo Windows ou por outro programa. Tente outra.")) }
             }
         };
-        self.hotkey_error =
-            (!ok).then(|| (kind, format!("{hotkey} já é usado pelo Windows ou por outro programa. Tente outra.")));
+        self.hotkey_error = result.err().map(|e| (kind, e));
     }
 
     fn set_scale(&mut self, scale: f32) {

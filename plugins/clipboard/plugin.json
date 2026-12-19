@@ -1,16 +1,18 @@
 {
   "id": "clipboard",
   "name": "Área de transferência",
-  "description": "Histórico do que você copiou, na paleta: escolha um item para colar de novo.",
-  "version": "1.0.0",
+  "description": "Histórico do que você copiou (textos, cores, números, links e imagens), na paleta: escolha um item para colar de novo.",
+  "version": "1.1.0",
   "author": "Dynamic Island",
   "main": "island-clipboard.exe",
   "icon": "E77F",
   "logo": "logo.svg",
   "settings": [
+    { "key": "hotkey", "title": "Atalho do histórico", "description": "Abre o histórico direto na paleta. Pode ser Win+V: a ilha o captura antes do Windows.", "type": "hotkey", "command": "history", "default": "" },
     { "key": "max_items", "title": "Itens no histórico", "type": "slider", "min": 10, "max": 200, "step": 10, "default": 50 },
     { "key": "paste", "title": "Colar direto", "description": "Escolher um item cola no app em que você estava (senão, só copia).", "type": "toggle", "default": true },
-    { "key": "persist", "title": "Guardar ao reiniciar", "description": "Salva o histórico em disco (texto puro). Desligado, ele some ao fechar a ilha, como o Win+V.", "type": "toggle", "default": false },
+    { "key": "images", "title": "Imagens", "description": "Guarda também imagens copiadas (prints, imagens do navegador), com miniatura e prévia. Os arquivos ficam na pasta de dados da ilha (cache\\clipboard) e são apagados quando saem do histórico (ou quando a ilha fecha, sem \"Guardar ao reiniciar\").", "type": "toggle", "default": true },
+    { "key": "persist", "title": "Guardar ao reiniciar", "description": "Salva o histórico em disco (texto puro e imagens). Desligado, ele some ao fechar a ilha, como o Win+V.", "type": "toggle", "default": false },
     { "key": "ignore_apps", "title": "Ignorar apps", "description": "O que estes apps copiam não entra no histórico (separados por vírgula). Gerenciadores de senha que marcam a cópia como privada já são ignorados.", "type": "text", "default": "KeePass.exe, KeePassXC.exe, 1Password.exe, Bitwarden.exe" }
   ]
 }

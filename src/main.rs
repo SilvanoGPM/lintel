@@ -35,10 +35,17 @@ fn main() -> windows::core::Result<()> {
         // Coordenadas em pixels reais, com reescala própria por monitor.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
         RoInitialize(RO_INIT_SINGLETHREADED)?;
+        // Arrastar arquivos da paleta (OLE) precisa do OLE na thread de UI.
+        if let Err(e) = windows::Win32::System::Ole::OleInitialize(None) {
+            eprintln!("OLE indisponível (arrastar arquivos não funciona): {e:?}");
+        }
     }
+    palette::clear_drag_dir();
 
     // O Compositor exige um DispatcherQueue na thread de UI.
     let _dispatcher = compositor::create_dispatcher_queue()?;
 
-    window::run()
+    let result = window::run();
+    palette::clear_drag_dir();
+    result
 }
