@@ -9,8 +9,8 @@ use windows::core::Result;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionColorBrush, CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
-    ContainerVisual, ShapeVisual, SpriteVisual,
+    CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
+    ContainerVisual, LayerVisual, ShapeVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::HWND;
 use windows_numerics::{Vector2, Vector3};
@@ -169,14 +169,18 @@ pub struct Island {
     /// Contém a ilha inteira. Sua escala vertical, ancorada no topo, faz a ilha aparecer e
     /// sumir sem deformar a forma (corpo e orelhas encolhem juntos, sempre colados na borda).
     scaler: ContainerVisual,
-    /// Blur (opcional) e conteúdo, recortados por `clip_geometry`.
+    /// Blur (opcional), recortado na forma do corpo (`fill_geometry`, a mesma do
+    /// preenchimento: recortado 1 px para dentro, sobraria um anel sem blur em volta).
     backdrop_box: ContainerVisual,
     content_box: ContainerVisual,
     content: ContainerVisual,
+    /// Camada com o preenchimento e as orelhas, opacos; a opacidade da ilha é aplicada nela
+    /// inteira. Opacidade em cada um escureceria a faixa onde a orelha passa por baixo do
+    /// corpo (uma barra visível com a ilha translúcida).
+    shell: LayerVisual,
     /// O preenchimento preto. É uma forma (com antialiasing), não um recorte: é ela que
     /// define o contorno visível da ilha.
     fill: ShapeVisual,
-    fill_brush: CompositionColorBrush,
     /// Blur do que está atrás (HostBackdropBrush), quando ligado.
     blur: Option<SpriteVisual>,
     fill_geometry: CompositionRoundedRectangleGeometry,
@@ -216,21 +220,27 @@ impl Island {
 
         // 1) Blur do que está atrás (por baixo do preto), se ligado (ver `set_material`).
         let backdrop_box = compositor.CreateContainerVisual()?;
-        backdrop_box.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip_geometry)?)?;
+        backdrop_box.SetClip(&compositor.CreateGeometricClipWithGeometry(&fill_geometry)?)?;
         scaler.Children()?.InsertAtTop(&backdrop_box)?;
 
-        // 2) O preto (se funde à moldura da tela); translúcido, deixa o blur aparecer.
+        // 2) O preto (se funde à moldura da tela) e as orelhas, numa camada achatada com a
+        //    opacidade do material: translúcida, deixa o blur aparecer.
+        let shell = compositor.CreateLayerVisual()?;
+        shell.SetOpacity(material.alpha as f32 / 255.0)?;
+        scaler.Children()?.InsertAtTop(&shell)?;
         let fill = compositor.CreateShapeVisual()?;
         let shape = compositor.CreateSpriteShapeWithGeometry(&fill_geometry)?;
-        let fill_brush = compositor.CreateColorBrushWithColor(Color {
-            A: material.alpha,
-            R: 0,
-            G: 0,
-            B: 0,
-        })?;
+        let fill_brush = compositor.CreateColorBrushWithColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
         shape.SetFillBrush(&fill_brush)?;
         fill.Shapes()?.Append(&shape)?;
-        scaler.Children()?.InsertAtTop(&fill)?;
+        shell.Children()?.InsertAtTop(&fill)?;
+
+        // Orelhas: desenhadas com D2D (antialiasing próprio), pretas como o preenchimento.
+        let ears = [compositor.CreateSpriteVisual()?, compositor.CreateSpriteVisual()?];
+        for ear in &ears {
+            shell.Children()?.InsertAtTop(ear)?;
+        }
+        ears[1].SetScale(Vector3 { X: -1.0, Y: 1.0, Z: 1.0 })?;
 
         // 3) Conteúdo dos plugins.
         let content_box = compositor.CreateContainerVisual()?;
@@ -240,13 +250,6 @@ impl Island {
         content.SetOpacity(0.0)?;
         content_box.Children()?.InsertAtTop(&content)?;
         scaler.Children()?.InsertAtTop(&content_box)?;
-
-        // 4) Orelhas: desenhadas com D2D (antialiasing próprio) na mesma cor do preenchimento.
-        let ears = [compositor.CreateSpriteVisual()?, compositor.CreateSpriteVisual()?];
-        for ear in &ears {
-            scaler.Children()?.InsertAtTop(ear)?;
-        }
-        ears[1].SetScale(Vector3 { X: -1.0, Y: 1.0, Z: 1.0 })?;
 
         let mut scene = Scene::new(&compositor, &graphics, &content, metrics.scale)?;
         scene.set_widths(metrics.expanded_w, metrics.compact_max)?;
@@ -259,8 +262,8 @@ impl Island {
             backdrop_box,
             content_box,
             content,
+            shell,
             fill,
-            fill_brush,
             blur: None,
             fill_geometry,
             clip_geometry,
@@ -289,7 +292,7 @@ impl Island {
         let side = self.ear_size();
         let (width, height) = (side + EAR_OVERLAP + EAR_PAD * 2.0, side + EAR_PAD * 2.0);
         let surface = self.graphics.surface(width, height)?;
-        let color = rgba(0, 0, 0, self.material.alpha as f32 / 255.0);
+        let color = rgba(0, 0, 0, 1.0);
         let k = self.metrics.scale;
         self.graphics.draw(&surface, k, |dc, _, _| {
             // Coordenadas em DIPs: converte as medidas em px.
@@ -354,9 +357,7 @@ impl Island {
         self.material = material;
         self.set_blur(material.blur)?;
         if alpha_changed {
-            self.fill_brush.SetColor(Color { A: material.alpha, R: 0, G: 0, B: 0 })?;
-            // A cor das orelhas fica gravada na superfície delas.
-            self.build_ears()?;
+            self.shell.SetOpacity(material.alpha as f32 / 255.0)?;
         }
         Ok(())
     }
@@ -539,6 +540,7 @@ impl Island {
         for visual in [&self.root, &self.scaler, &self.backdrop_box, &self.content_box] {
             visual.SetSize(size)?;
         }
+        self.shell.SetSize(size)?;
         self.fill.SetSize(size)?;
         // Ancorado no centro do topo: a escala vertical cresce a ilha a partir da borda.
         self.scaler.SetCenterPoint(Vector3 { X: self.metrics.center, Y: 0.0, Z: 0.0 })?;
