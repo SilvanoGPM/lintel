@@ -687,6 +687,9 @@ pub enum NodeKind {
         rays: u8,
         #[serde(default, skip_serializing_if = "is_false")]
         animated: bool,
+        /// O logo inteiro pisca (ex.: "esperando você").
+        #[serde(default, skip_serializing_if = "is_false")]
+        blink: bool,
     },
     /// Bolinha de status; `pulse` = pulsando.
     Dot {
@@ -785,7 +788,11 @@ pub mod ui {
     }
     /// Logo em raios; `animated` = pontas pulsando em onda (indicador de "trabalhando").
     pub fn burst(size: f32, color: &str, animated: bool) -> Node {
-        node(NodeKind::Burst { size, color: Some(color.into()), rays: 12, animated })
+        node(NodeKind::Burst { size, color: Some(color.into()), rays: 12, animated, blink: false })
+    }
+    /// Logo em raios piscando (o logo inteiro some e volta, devagar).
+    pub fn burst_blink(size: f32, color: &str) -> Node {
+        node(NodeKind::Burst { size, color: Some(color.into()), rays: 12, animated: false, blink: true })
     }
     pub fn dot(size: f32, color: &str, pulse: bool) -> Node {
         node(NodeKind::Dot { size, color: Some(color.into()), pulse })

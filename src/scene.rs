@@ -147,7 +147,13 @@ enum Body {
     Equalizer { bars: Vec<(SpriteVisual, CompositionRoundedRectangleGeometry)>, brush: CompositionColorBrush, playing: Option<bool> },
     Button { bg: SpriteVisual, geo: CompositionRoundedRectangleGeometry, bg_brush: CompositionColorBrush, sprite: SpriteVisual, surface: CompositionDrawingSurface, style: ButtonStyle },
     Spinner { shape: ShapeVisual, brush: CompositionColorBrush },
-    Burst { shape: ShapeVisual, rays: Vec<(CompositionSpriteShape, CompositionLineGeometry)>, brush: CompositionColorBrush, animated: Option<bool> },
+    Burst {
+        shape: ShapeVisual,
+        rays: Vec<(CompositionSpriteShape, CompositionLineGeometry)>,
+        brush: CompositionColorBrush,
+        animated: Option<bool>,
+        blink: Option<bool>,
+    },
     Dot { sprite: SpriteVisual, geo: CompositionRoundedRectangleGeometry, brush: CompositionColorBrush, pulse: Option<bool> },
 }
 
@@ -1049,7 +1055,7 @@ impl Scene {
                     shape.Shapes()?.Append(&ray)?;
                     lines.push((ray, geo));
                 }
-                Body::Burst { shape, rays: lines, brush, animated: None }
+                Body::Burst { shape, rays: lines, brush, animated: None, blink: None }
             }
             NodeKind::Dot { .. } => {
                 let sprite = c.CreateSpriteVisual()?;
@@ -1314,8 +1320,20 @@ impl Scene {
                     forever(&c, &*shape, "RotationAngleInDegrees", &[0.0, 360.0], 0.9, true)?;
                 }
             }
-            (Body::Burst { rays, brush, animated: shown, .. }, NodeKind::Burst { color, animated, .. }) => {
+            (
+                Body::Burst { shape, rays, brush, animated: shown, blink: blinking },
+                NodeKind::Burst { color, animated, blink, .. },
+            ) => {
                 brush.SetColor(ui_color(parse_color(color.as_deref(), (0xD9, 0x77, 0x57, 1.0))))?;
+                if *blinking != Some(*blink) {
+                    *blinking = Some(*blink);
+                    if *blink && animation_factor().is_some() {
+                        forever(&c, &*shape, "Opacity", &[1.0, 0.2, 1.0], 1.3, false)?;
+                    } else {
+                        stop(&*shape, "Opacity")?;
+                        shape.SetOpacity(1.0)?;
+                    }
+                }
                 if *shown != Some(*animated) {
                     *shown = Some(*animated);
                     let n = rays.len() as f32;

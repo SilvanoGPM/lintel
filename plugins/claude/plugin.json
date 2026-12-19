@@ -16,7 +16,7 @@
     { "key": "alert_stop", "title": "Avisar quando terminar", "type": "toggle", "default": true },
     { "key": "min_turn_s", "title": "Avisar o fim só de tarefas com pelo menos", "description": "Respostas rápidas não geram aviso.", "type": "slider", "min": 0, "max": 120, "step": 5, "default": 10, "unit": " s", "min_label": "Sempre" },
     { "key": "keep_visible", "title": "Ilha à vista enquanto o Claude espera você", "description": "Com a opção \"visível enquanto toca mídia\" ligada, vale também para o Claude.", "type": "toggle", "default": true },
-    { "key": "show_compact", "title": "Indicador na ilha compacta", "description": "Ícone do Claude girando enquanto alguma sessão trabalha.", "type": "toggle", "default": true },
+    { "key": "show_compact", "title": "Indicador na ilha compacta", "description": "O logo do Claude conta o estado: pontas em onda enquanto trabalha, piscando quando espera você e verde quando termina (até você abrir a ilha).", "type": "toggle", "default": true },
     { "key": "sound", "title": "Som nos avisos", "type": "toggle", "default": false },
     { "key": "settings_path", "title": "Arquivo de configurações do Claude Code", "description": "Vazio = %USERPROFILE%\\.claude\\settings.json", "type": "path", "default": "", "filter": "JSON|*.json" }
   ]

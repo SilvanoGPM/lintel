@@ -28,6 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const ORANGE: &str = "#D97757";
+const GREEN: &str = "#34D399";
+/// Por quanto tempo o logo fica verde ("pronto") se você não abrir a ilha.
+const DONE_FOR: Duration = Duration::from_secs(10 * 60);
 /// Marca dos hooks da ilha no settings.json (para atualizar e remover só os nossos).
 const MARK: &str = "--send claude";
 const HOOK_EVENTS: &[&str] = &["SessionStart", "UserPromptSubmit", "Notification", "PostToolUse", "Stop", "SessionEnd"];
@@ -111,6 +114,8 @@ struct Session {
     hwnd: Option<isize>,
     message: String,
     updated: Instant,
+    /// Terminou (Stop) e você ainda não viu: o logo da compacta fica verde.
+    done_at: Option<Instant>,
 }
 
 impl Session {
@@ -175,6 +180,8 @@ struct App {
     processes: Vec<u32>,
     host_exe: String,
     installed: bool,
+    /// Última vez que a ilha foi expandida (você viu as sessões).
+    seen_at: Option<Instant>,
 }
 
 impl App {
@@ -193,6 +200,7 @@ impl App {
             hwnd,
             message: String::new(),
             updated: Instant::now(),
+            done_at: None,
         });
         if !cwd.is_empty() && session.cwd != cwd {
             session.project = project_name(&cwd);
@@ -228,6 +236,7 @@ impl App {
                 None
             }
             "UserPromptSubmit" => {
+                session.done_at = None;
                 session.state = State::Working;
                 session.turn_start = Some(Instant::now());
                 session.message.clear();
@@ -277,6 +286,7 @@ impl App {
             "Stop" => {
                 let took = session.turn_start.take().map(|t| t.elapsed());
                 session.state = State::Idle;
+                session.done_at = Some(Instant::now());
                 let last = data.get("last_assistant_message").and_then(Value::as_str).unwrap_or("").trim().to_string();
                 session.message = last.clone();
                 let long_enough = took.is_none_or(|d| d >= min_turn);
@@ -307,20 +317,32 @@ impl App {
         self.sessions.values().filter(|s| s.state == State::Working).count()
     }
 
+    /// Alguma sessão terminou há pouco e você ainda não abriu a ilha para ver.
+    fn done_unseen(&self) -> bool {
+        self.sessions.values().any(|s| {
+            s.state == State::Idle
+                && s.done_at.is_some_and(|t| t.elapsed() < DONE_FOR && self.seen_at.is_none_or(|seen| seen < t))
+        })
+    }
+
     fn attention(&self) -> usize {
         self.sessions.values().filter(|s| matches!(s.state, State::Permission | State::Waiting)).count()
     }
 
     fn view(&self) -> View {
         let (working, attention) = (self.working(), self.attention());
-        let compact = (self.cfg.show_compact && (working > 0 || attention > 0)).then(|| {
-            // Trabalhando: o próprio logo pulsa. Esperando você: bolinha pulsando ao lado.
-            let mut right = Vec::new();
-            if attention > 0 {
-                right.push(dot(7.0, ORANGE, true).key("attention"));
-            }
-            right.push(burst(17.0, ORANGE, working > 0).key("spark"));
-            Compact { left: Vec::new(), right: vec![row_gap(6.0, right)] }
+        let done = self.done_unseen();
+        let compact = (self.cfg.show_compact && (working > 0 || attention > 0 || done)).then(|| {
+            // Na compacta o próprio logo conta o estado (quem precisa de você vem primeiro):
+            // piscando = esperando você; pontas em onda = trabalhando; verde = pronto.
+            let logo = if attention > 0 {
+                burst_blink(17.0, ORANGE)
+            } else if working > 0 {
+                burst(17.0, ORANGE, true)
+            } else {
+                burst(17.0, GREEN, false)
+            };
+            Compact { left: Vec::new(), right: vec![logo.key("spark")] }
         });
         let expanded = (!self.sessions.is_empty() || !self.processes.is_empty()).then(|| self.expanded());
         View {
@@ -338,7 +360,10 @@ impl App {
         let header = row_gap(
             8.0,
             vec![
-                burst(17.0, ORANGE, self.working() > 0).key("spark"),
+                // Na expandida o logo do título fica parado: quem gira é a sessão que trabalha.
+                // Chave própria: com a mesma da compacta, a ilha trataria os dois como um só
+                // elemento e o da compacta herdaria este (parado, sempre laranja).
+                burst(17.0, ORANGE, false).key("spark-title"),
                 text("Claude Code", TextStyle::Label),
                 spacer(),
                 text_color(
@@ -366,7 +391,7 @@ impl App {
         });
         for s in sessions.iter().take(4) {
             let indicator = match s.state {
-                State::Working => burst(14.0, ORANGE, true),
+                State::Working => spinner(14.0, Some(ORANGE)),
                 State::Permission => dot(8.0, ORANGE, true),
                 State::Waiting => dot(8.0, "#FBBF24", true),
                 State::Idle => dot(8.0, "#34D399", false),
@@ -619,6 +644,7 @@ fn main() {
             processes: Vec::new(),
             host_exe: String::new(),
             installed: false,
+            seen_at: None,
         };
         let publish = |ctx: &Ctx, app: &App| {
             ctx.view(app.view());
@@ -626,6 +652,7 @@ fn main() {
             ctx.status(app.status());
         };
         let mut visible = false;
+        let mut expanded = false;
         let mut next_poll = Instant::now();
         loop {
             // Com sessões trabalhando, atualiza o tempo decorrido; senão, verifica os
@@ -659,6 +686,12 @@ fn main() {
                 Some(Event::Host(HostMsg::Island { state })) => {
                     let was = visible;
                     visible = state != IslandState::Hidden;
+                    expanded = state == IslandState::Expanded;
+                    // Expandiu: você viu as sessões, o "pronto" verde sai da compacta.
+                    if state == IslandState::Expanded {
+                        app.seen_at = Some(Instant::now());
+                        publish(&ctx, &app);
+                    }
                     if visible && !was {
                         app.prune();
                         publish(&ctx, &app);
@@ -670,6 +703,10 @@ fn main() {
                     let sid = data.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
                     let before = app.sessions.get(&sid).map(|s| s.state);
                     let alert = app.on_hook(&data);
+                    // Terminou com a ilha aberta: você já está vendo, não fica verde depois.
+                    if expanded {
+                        app.seen_at = Some(Instant::now());
+                    }
                     let after = app.sessions.get(&sid).map(|s| s.state);
                     let was_waiting = matches!(before, Some(State::Permission | State::Waiting));
                     // (Com um aviso novo da mesma sessão, a ilha troca um pelo outro no lugar.)
@@ -776,6 +813,7 @@ mod tests {
             processes: Vec::new(),
             host_exe: String::new(),
             installed: true,
+            seen_at: None,
         };
         let base = json!({ "session_id": "s1", "cwd": "C:\\proj\\meu-app" });
         let with = |event: &str, extra: Value| {
@@ -807,6 +845,15 @@ mod tests {
         assert!(done.title.starts_with("Claude terminou"));
         assert!(done.body.contains("Tudo pronto."));
         assert_eq!(app.working(), 0);
+        // Terminou e você não viu: logo verde na compacta, até expandir a ilha.
+        assert!(app.done_unseen());
+        assert!(app.view().compact.is_some());
+        app.seen_at = Some(Instant::now());
+        assert!(!app.done_unseen());
+        // Novo pedido limpa o "pronto"; terminar de novo volta a avisar.
+        app.on_hook(&with("UserPromptSubmit", json!({})));
+        app.on_hook(&with("Stop", json!({})));
+        assert!(app.done_unseen());
         app.on_hook(&with("SessionEnd", json!({})));
         assert!(app.sessions.is_empty());
     }
