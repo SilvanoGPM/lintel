@@ -64,5 +64,6 @@ function Get-Sha256([string]$Path) {
 $sums = Get-ChildItem $Dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | ForEach-Object {
     "$(Get-Sha256 $_.FullName)  $($_.Name)"
 }
-Set-Content -Path (Join-Path $Dist 'SHA256SUMS.txt') -Value $sums -Encoding ASCII
+# Quebra de linha LF, para o sha256sum -c do Linux/macOS também aceitar.
+[System.IO.File]::WriteAllText((Join-Path $Dist 'SHA256SUMS.txt'), (($sums -join "`n") + "`n"))
 Get-ChildItem $Dist | Select-Object Name, Length | Format-Table -AutoSize
