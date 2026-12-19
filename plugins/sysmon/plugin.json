@@ -18,6 +18,11 @@
       "options": [ { "value": "cpu", "label": "CPU" }, { "value": "ram", "label": "RAM" }, { "value": "gpu", "label": "GPU" }, { "value": "net", "label": "Rede" }, { "value": "disk", "label": "Disco" }, { "value": "battery", "label": "Bateria" } ],
       "default": ["cpu", "ram", "gpu", "net", "disk"] },
     { "key": "interval", "title": "Atualizar a cada", "description": "Com a ilha escondida, nada é medido.", "type": "slider", "min": 1, "max": 5, "step": 1, "default": 1, "unit": " s" },
-    { "key": "drives", "title": "Unidades de armazenamento", "description": "Letras separadas por vírgula (ex.: C, D). O medidor mostra a mais cheia.", "type": "text", "default": "C", "placeholder": "C" }
+    { "key": "drives", "title": "Unidades de armazenamento", "description": "Letras separadas por vírgula (ex.: C, D). O medidor mostra a mais cheia.", "type": "text", "default": "C", "placeholder": "C" },
+    { "key": "power_alerts", "title": "Avisos de bateria", "description": "A ilha desce para avisar do carregador e da bateria (só em aparelhos com bateria).", "type": "toggle", "default": true },
+    { "key": "charger_alerts", "title": "Carregador conectado/desconectado", "type": "toggle", "default": true },
+    { "key": "low_pct", "title": "Bateria fraca em", "description": "0 desliga.", "type": "slider", "min": 0, "max": 50, "step": 5, "default": 20, "unit": "%" },
+    { "key": "critical_pct", "title": "Bateria crítica em", "description": "0 desliga.", "type": "slider", "min": 0, "max": 25, "step": 1, "default": 10, "unit": "%" },
+    { "key": "full_alert", "title": "Avisar quando carregar 100%", "type": "toggle", "default": false }
   ]
 }

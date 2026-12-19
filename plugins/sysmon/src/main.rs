@@ -6,11 +6,13 @@
 
 #![windows_subsystem = "windows"]
 
+mod power;
+
 use std::time::{Duration, Instant};
 
 use island_sdk::ui::*;
 use island_sdk::{
-    run, setting, Command, Compact, Ctx, Event, HostMsg, IslandState, Node, NodeKind, TextStyle, Value, View,
+    run, setting, Alert, Command, Compact, Ctx, Event, HostMsg, IslandState, Node, NodeKind, TextStyle, Value, View,
 };
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::FILETIME;
@@ -94,6 +96,8 @@ struct Settings {
     expanded: Vec<Metric>,
     interval: Duration,
     drives: Vec<char>,
+    power: power::Rules,
+    power_alerts: bool,
 }
 
 impl Settings {
@@ -118,6 +122,13 @@ impl Settings {
             expanded: list("expanded", &["cpu", "ram", "gpu", "net", "disk"]),
             interval: Duration::from_secs_f64(setting(v, "interval", 1.0f64).clamp(0.5, 10.0)),
             drives,
+            power: power::Rules {
+                charger: setting(v, "charger_alerts", true),
+                low: Some(setting(v, "low_pct", 20.0f64).clamp(0.0, 100.0) as u8).filter(|p| *p > 0),
+                critical: Some(setting(v, "critical_pct", 10.0f64).clamp(0.0, 100.0) as u8).filter(|p| *p > 0),
+                full: setting(v, "full_alert", false),
+            },
+            power_alerts: setting(v, "power_alerts", true),
         }
     }
 
@@ -488,8 +499,67 @@ fn commands(r: &Reading) -> Vec<Command> {
         .keywords(&["task manager", "processos", "cpu", "memória", "desempenho"])]
 }
 
+/// Aviso de energia na ilha.
+fn power_alert(ctx: &Ctx, n: &power::Notice) {
+    use power::Kind;
+    let (title, color, glyph, duration) = match n.kind {
+        Kind::Plugged => ("Carregador conectado", "#34D399", "\u{E945}", 3500),
+        Kind::Unplugged => ("Carregador desconectado", "#AEAEB2", "\u{E83F}", 3500),
+        Kind::Low => ("Bateria fraca", "#FBBF24", "\u{E83F}", 8000),
+        Kind::Critical => ("Bateria crítica", "#F87171", "\u{E83F}", 15000),
+        Kind::Full => ("Bateria carregada", "#34D399", "\u{E83F}", 5000),
+    };
+    let mut body = format!("{}%", n.percent);
+    match n.kind {
+        Kind::Plugged => body.push_str(" · carregando"),
+        Kind::Low | Kind::Critical | Kind::Unplugged => {
+            if let Some(s) = n.remaining_s {
+                body.push_str(&format!(" · {}", power::remaining_label(s)));
+            }
+            if n.kind == Kind::Critical {
+                body.push_str(" · conecte o carregador");
+            }
+        }
+        Kind::Full => body.push_str(" · pode tirar da tomada"),
+    }
+    let ring = node(NodeKind::Ring {
+        value: n.percent as f32 / 100.0,
+        size: 30.0,
+        thickness: 3.0,
+        color: Some(color.into()),
+        label: None,
+        icon: Some(glyph.into()),
+        caption: None,
+    });
+    ctx.alert(Alert {
+        id: "power".into(),
+        title: title.into(),
+        body,
+        leading: Some(ring),
+        trailing: None,
+        duration_ms: duration,
+        action: None,
+        accent: Some(color.into()),
+    });
+}
+
+enum Custom {
+    Power(power::Power),
+}
+
 fn main() {
-    run::<()>(|ctx: Ctx, rx, _tx| {
+    run::<Custom>(|ctx: Ctx, rx, tx| {
+        // Energia: leitura leve a cada 5 s, mesmo com a ilha escondida (é quando o aviso
+        // mais importa). Sem bateria, a thread termina.
+        std::thread::spawn(move || {
+            while let Some(p) = power::read() {
+                if tx.send(Event::Custom(Custom::Power(p))).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let mut watch = power::Watch::default();
         let mut cfg = Settings::from(&Value::Null);
         let mut sampler = Sampler::new();
         let mut visible = false;
@@ -533,6 +603,12 @@ fn main() {
                 }
                 Some(Event::Host(HostMsg::Action { id, .. })) if id == "taskmgr" => open_task_manager(),
                 Some(Event::Host(HostMsg::Shutdown)) => break,
+                Some(Event::Custom(Custom::Power(p))) => {
+                    let notice = watch.update(p, &cfg.power);
+                    if let (true, Some(n)) = (cfg.power_alerts, notice) {
+                        power_alert(&ctx, &n);
+                    }
+                }
                 Some(_) => {}
                 None => {
                     if visible {
