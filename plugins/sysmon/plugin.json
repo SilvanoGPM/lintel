@@ -1,0 +1,23 @@
+{
+  "id": "sysmon",
+  "name": "Recursos do sistema",
+  "description": "CPU, memória, GPU, rede, armazenamento e bateria em medidores circulares que mudam de cor conforme enchem.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-sysmon.exe",
+  "icon": "E9D9",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "compact_idle", "title": "Ilha compacta, sem música", "description": "Medidores na ilha compacta quando nada mais está nela.", "type": "multi",
+      "options": [ { "value": "cpu", "label": "CPU" }, { "value": "ram", "label": "RAM" }, { "value": "gpu", "label": "GPU" }, { "value": "net", "label": "Rede" }, { "value": "disk", "label": "Disco" }, { "value": "battery", "label": "Bateria" } ],
+      "default": ["cpu", "ram"] },
+    { "key": "compact_playing", "title": "Ilha compacta, com música", "description": "Medidores ao lado da música (ou de outro plugin) na ilha compacta.", "type": "multi",
+      "options": [ { "value": "cpu", "label": "CPU" }, { "value": "ram", "label": "RAM" }, { "value": "gpu", "label": "GPU" }, { "value": "net", "label": "Rede" }, { "value": "disk", "label": "Disco" }, { "value": "battery", "label": "Bateria" } ],
+      "default": ["cpu"] },
+    { "key": "expanded", "title": "Ilha expandida", "description": "Medidores grandes, com valores.", "type": "multi",
+      "options": [ { "value": "cpu", "label": "CPU" }, { "value": "ram", "label": "RAM" }, { "value": "gpu", "label": "GPU" }, { "value": "net", "label": "Rede" }, { "value": "disk", "label": "Disco" }, { "value": "battery", "label": "Bateria" } ],
+      "default": ["cpu", "ram", "gpu", "net", "disk"] },
+    { "key": "interval", "title": "Atualizar a cada", "description": "Com a ilha escondida, nada é medido.", "type": "slider", "min": 1, "max": 5, "step": 1, "default": 1, "unit": " s" },
+    { "key": "drives", "title": "Unidades de armazenamento", "description": "Letras separadas por vírgula (ex.: C, D). O medidor mostra a mais cheia.", "type": "text", "default": "C", "placeholder": "C" }
+  ]
+}

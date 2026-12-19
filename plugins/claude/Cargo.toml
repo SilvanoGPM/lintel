@@ -1,0 +1,17 @@
+[package]
+name = "island-claude"
+version = "1.0.0"
+edition = "2021"
+description = "Plugin do Claude Code para a Dynamic Island (avisos via hooks, sessões e processos)"
+
+[dependencies]
+island-sdk = { workspace = true }
+# preserve_order: o settings.json do Claude Code é reescrito sem embaralhar as chaves.
+serde_json = { workspace = true, features = ["preserve_order"] }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+] }

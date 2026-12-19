@@ -15,17 +15,14 @@ use windows::UI::Composition::{
 use windows::Win32::Foundation::HWND;
 use windows_numerics::{Vector2, Vector3};
 
-use crate::compositor::{create_window_target, spring_to, stop, tween_to, Spring, Value};
-use crate::render::{rect, rgba, Graphics};
-use crate::widgets::{Layout, Widget, WidgetContext};
+use island_sdk::Alert;
 
-// Medidas lógicas (DIPs, 96 dpi). Multiplicadas pela escala do monitor.
-const COMPACT_H: f32 = 34.0;
-pub const IDLE_W: f32 = 248.0;
-pub const EXPANDED_W: f32 = 520.0;
-pub const EXPANDED_H: f32 = 160.0;
-/// Raio dos cantos de baixo (os de cima ficam retos, colados no topo da tela).
-const COMPACT_RADIUS: f32 = 14.0;
+use crate::compositor::{create_window_target, spring_to, stop, tween_to, Spring, Value};
+use crate::plugins::Content;
+use crate::render::{rect, rgba, Graphics};
+use crate::scene::{Layout, Scene, COMPACT_H, COMPACT_RADIUS, IDLE_W, MAX_EXPANDED_H};
+
+/// Raio dos cantos de baixo da ilha expandida (os de cima ficam retos, colados no topo).
 const EXPANDED_RADIUS: f32 = 28.0;
 /// Lado das "orelhas" côncavas nos cantos de cima.
 const EAR: f32 = 12.0;
@@ -81,20 +78,25 @@ pub struct Metrics {
     pub width: f32,
     /// Centro horizontal da ilha, em px da janela.
     pub center: f32,
+    /// Largura da ilha expandida (DIPs).
+    pub expanded_w: f32,
+    /// Largura máxima da ilha compacta (DIPs).
+    pub compact_max: f32,
 }
 
 impl Metrics {
     /// `position`: 0 = o mais à esquerda possível, 1 = o mais à direita. A ilha expandida
     /// (com as orelhas e a folga da mola) fica sempre inteira dentro do monitor.
-    pub fn new(scale: f32, width: f32, position: f32) -> Self {
-        let mut m = Self { scale, width, center: width / 2.0 };
+    pub fn new(scale: f32, width: f32, position: f32, expanded_w: f32, compact_max: f32) -> Self {
+        let mut m = Self { scale, width, center: width / 2.0, expanded_w, compact_max };
         m.center = m.center_for(position);
         m
     }
 
-    /// Meia largura que precisa caber dentro do monitor, em px.
+    /// Meia largura que precisa caber dentro do monitor, em px: a da maior forma possível
+    /// (expandida ou compacta no limite).
     fn half_extent(&self) -> f32 {
-        (EXPANDED_W / 2.0 + EAR + PAD) * self.scale
+        (self.expanded_w.max(self.compact_max) / 2.0 + EAR + PAD) * self.scale
     }
 
     pub fn center_for(&self, position: f32) -> f32 {
@@ -116,9 +118,10 @@ impl Metrics {
         ((center - half) / free).clamp(0.0, 1.0)
     }
 
-    /// Tamanho do HWND em pixels: o monitor inteiro de largura, altura da ilha expandida + folga.
+    /// Tamanho do HWND em pixels: o monitor inteiro de largura, a maior altura possível da
+    /// ilha expandida + folga.
     pub fn window_size(&self) -> (i32, i32) {
-        let h = (EXPANDED_H + PAD) * self.scale;
+        let h = (MAX_EXPANDED_H + PAD) * self.scale;
         (self.width.ceil() as i32, h.ceil() as i32)
     }
 
@@ -139,8 +142,8 @@ impl Metrics {
     }
 
     /// Retângulo (px) que cobre a ilha expandida, as orelhas e o overshoot da mola.
-    pub fn expanded_bounds(&self) -> (i32, i32, i32, i32) {
-        let s = self.shape(EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS);
+    pub fn expanded_bounds(&self, expanded_h: f32) -> (i32, i32, i32, i32) {
+        let s = self.shape(self.expanded_w, expanded_h, EXPANDED_RADIUS);
         let extra = (EAR + PAD) * self.scale;
         (
             (s.x - extra).floor() as i32,
@@ -156,19 +159,6 @@ impl Metrics {
 pub struct Material {
     pub blur: bool,
     pub alpha: u8,
-}
-
-/// Monta o contexto de widget emprestando só os campos necessários
-/// (assim `self.widgets` continua livre para empréstimo mutável).
-macro_rules! widget_ctx {
-    ($island:expr) => {
-        WidgetContext {
-            compositor: &$island.compositor,
-            graphics: &$island.graphics,
-            root: &$island.content,
-            scale: $island.metrics.scale,
-        }
-    };
 }
 
 pub struct Island {
@@ -199,8 +189,10 @@ pub struct Island {
     metrics: Metrics,
     expanded: bool,
     visible: bool,
-    compact_w: f32,
-    widgets: Vec<Box<dyn Widget>>,
+    /// Ilha compacta (ou alerta): largura, altura e raio, em DIPs.
+    compact: (f32, f32, f32),
+    expanded_h: f32,
+    scene: Scene,
 }
 
 /// Escala do `scaler` em cada estado de visibilidade.
@@ -209,12 +201,7 @@ fn visibility_scale(visible: bool) -> Vector3 {
 }
 
 impl Island {
-    pub fn new(
-        hwnd: HWND,
-        metrics: Metrics,
-        material: Material,
-        widgets: Vec<Box<dyn Widget>>,
-    ) -> Result<Self> {
+    pub fn new(hwnd: HWND, metrics: Metrics, material: Material) -> Result<Self> {
         let compositor = Compositor::new()?;
         let target = create_window_target(&compositor, hwnd)?;
         let graphics = Graphics::new(&compositor)?;
@@ -245,7 +232,7 @@ impl Island {
         fill.Shapes()?.Append(&shape)?;
         scaler.Children()?.InsertAtTop(&fill)?;
 
-        // 3) Conteúdo dos widgets.
+        // 3) Conteúdo dos plugins.
         let content_box = compositor.CreateContainerVisual()?;
         content_box.SetClip(&compositor.CreateGeometricClipWithGeometry(&clip_geometry)?)?;
         let content = compositor.CreateContainerVisual()?;
@@ -261,6 +248,8 @@ impl Island {
         }
         ears[1].SetScale(Vector3 { X: -1.0, Y: 1.0, Z: 1.0 })?;
 
+        let mut scene = Scene::new(&compositor, &graphics, &content, metrics.scale)?;
+        scene.set_widths(metrics.expanded_w, metrics.compact_max)?;
         let mut island = Self {
             compositor,
             graphics,
@@ -281,13 +270,13 @@ impl Island {
             expanded: false,
             // Começa escondida; a janela decide quando mostrar.
             visible: false,
-            compact_w: IDLE_W,
-            widgets,
+            compact: (IDLE_W, COMPACT_H, COMPACT_RADIUS),
+            expanded_h: crate::scene::MIN_EXPANDED_H,
+            scene,
         };
         island.set_blur(material.blur)?;
         island.build_ears()?;
-        island.mount_widgets()?;
-        island.compact_w = island.wanted_compact_width();
+        island.sync_sizes();
         island.apply_layout()?;
         Ok(island)
     }
@@ -334,7 +323,11 @@ impl Island {
 
     /// Largura compacta atual, em DIPs.
     pub fn compact_width(&self) -> f32 {
-        self.compact_w
+        self.compact.0
+    }
+
+    pub fn expanded_height(&self) -> f32 {
+        self.expanded_h
     }
 
     fn set_blur(&mut self, on: bool) -> Result<()> {
@@ -368,20 +361,17 @@ impl Island {
         Ok(())
     }
 
-    /// Algum widget quer a ilha visível mesmo sem o mouse (ex.: mídia tocando)?
-    pub fn widgets_want_visible(&self) -> bool {
-        self.widgets.iter().any(|w| w.wants_visible())
+    /// Algum plugin quer a ilha visível mesmo sem o mouse (ex.: mídia tocando)?
+    pub fn content_wants_visible(&self) -> bool {
+        self.scene.wants_visible()
     }
 
-    /// Ação principal (clique na ilha compacta). `true` = algum widget tratou.
-    pub fn primary_action(&mut self) -> Result<bool> {
-        let ctx = widget_ctx!(self);
-        for widget in self.widgets.iter_mut() {
-            if widget.primary_action(&ctx)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub fn alert_active(&self) -> bool {
+        self.scene.alert_active()
+    }
+
+    pub fn current_alert_is(&self, plugin: &str, id: &str) -> bool {
+        self.scene.alert_is(plugin, id)
     }
 
     /// Lado (px) das orelhas: largura extra de cada lado do corpo e altura a partir do topo.
@@ -391,9 +381,9 @@ impl Island {
 
     pub fn shape(&self, expanded: bool) -> Shape {
         if expanded {
-            self.metrics.shape(EXPANDED_W, EXPANDED_H, EXPANDED_RADIUS)
+            self.metrics.shape(self.metrics.expanded_w, self.expanded_h, EXPANDED_RADIUS)
         } else {
-            self.metrics.shape(self.compact_w, COMPACT_H, COMPACT_RADIUS)
+            self.metrics.shape(self.compact.0, self.compact.1, self.compact.2)
         }
     }
 
@@ -438,28 +428,88 @@ impl Island {
         }
     }
 
-    fn wanted_compact_width(&self) -> f32 {
-        self.widgets
-            .iter()
-            .map(|w| w.compact_width())
-            .fold(IDLE_W, f32::max)
-    }
-
-    fn mount_widgets(&mut self) -> Result<()> {
-        let ctx = widget_ctx!(self);
-        for widget in self.widgets.iter_mut() {
-            widget.mount(&ctx)?;
-        }
-        Ok(())
-    }
-
-    fn layout_widgets(&mut self, spring: Option<Spring>) -> Result<()> {
+    fn layout_scene(&mut self, spring: Option<Spring>) -> Result<()> {
         let layout = self.layout_state(spring);
-        let ctx = widget_ctx!(self);
-        for widget in self.widgets.iter_mut() {
-            widget.layout(&ctx, &layout)?;
+        self.scene.layout(&layout)
+    }
+
+    /// Copia os tamanhos que a cena calculou. `true` = mudou.
+    fn sync_sizes(&mut self) -> bool {
+        let compact = self.scene.compact_dims();
+        let expanded_h = self.scene.expanded_height();
+        let changed = compact != self.compact || (expanded_h - self.expanded_h).abs() > 0.5;
+        self.compact = compact;
+        self.expanded_h = expanded_h;
+        changed
+    }
+
+    /// Depois de mudar o conteúdo: anima a forma se o tamanho mudou. `true` = mudou.
+    fn after_content(&mut self, changed: bool) -> Result<bool> {
+        let resized = self.sync_sizes() || changed;
+        if resized {
+            self.animate_shape(SPRING_RESIZE)?;
+        } else {
+            self.layout_scene(Some(SPRING_RESIZE))?;
         }
-        Ok(())
+        Ok(resized)
+    }
+
+    /// Novo conteúdo composto dos plugins. `true` = o tamanho da ilha mudou.
+    pub fn set_content(&mut self, content: Content) -> Result<bool> {
+        let changed = self.scene.set_content(content, self.visible)?;
+        self.after_content(changed)
+    }
+
+    /// Mostra (ou tira) um alerta. `true` = o tamanho da ilha mudou.
+    pub fn set_alert(&mut self, alert: Option<(String, Alert)>) -> Result<bool> {
+        let changed = self.scene.set_alert(alert, self.visible)?;
+        self.after_content(changed)
+    }
+
+    pub fn refresh_clock(&mut self) -> Result<()> {
+        let changed = self.scene.refresh_clock(self.visible)?;
+        self.after_content(changed).map(|_| ())
+    }
+
+    pub fn set_palette_hint(&mut self, hint: String) {
+        self.scene.palette_hint = hint;
+    }
+
+    /// Clique em px da janela: (plugin, ação) do elemento clicado.
+    pub fn click(&self, x: f32, y: f32) -> Option<(String, String)> {
+        self.scene.click(x, y)
+    }
+
+    pub fn seek_at(&self, x: f32, y: f32) -> Option<(String, String, String)> {
+        self.scene.seek_at(x, y)
+    }
+
+    pub fn seek_fraction(&self, key: &str, x: f32) -> Option<f32> {
+        self.scene.seek_fraction(key, x)
+    }
+
+    pub fn seek_preview(&mut self, key: &str, fraction: Option<f32>) {
+        let _ = self.scene.seek_preview(key, fraction);
+    }
+
+    pub fn hover(&mut self, point: Option<(f32, f32)>) {
+        let _ = self.scene.hover(point);
+    }
+
+    pub fn move_focus(&mut self, m: crate::scene::FocusMove) {
+        let _ = self.scene.move_focus(m);
+    }
+
+    pub fn focus_first(&mut self) {
+        let _ = self.scene.focus_first();
+    }
+
+    pub fn focused(&self) -> Option<(String, String)> {
+        self.scene.focused()
+    }
+
+    pub fn clear_focus(&mut self) {
+        let _ = self.scene.clear_focus();
     }
 
     /// Reaplica tudo sem animação (início, mudança de DPI/monitor/tamanho/posição).
@@ -468,10 +518,17 @@ impl Island {
             return Ok(());
         }
         let rescaled = (metrics.scale - self.metrics.scale).abs() > f32::EPSILON;
+        let resized = metrics.expanded_w != self.metrics.expanded_w || metrics.compact_max != self.metrics.compact_max;
         self.metrics = metrics;
         if rescaled {
             self.build_ears()?;
-            self.mount_widgets()?;
+            self.scene.set_scale(metrics.scale)?;
+        }
+        if resized {
+            self.scene.set_widths(metrics.expanded_w, metrics.compact_max)?;
+        }
+        if rescaled || resized {
+            self.sync_sizes();
         }
         self.apply_layout()
     }
@@ -509,7 +566,7 @@ impl Island {
             stop(visual, "Opacity")?;
             visual.SetOpacity(opacity)?;
         }
-        self.layout_widgets(None)
+        self.layout_scene(None)
     }
 
     /// Anima a forma até o estado atual. Preenchimento, recorte e orelhas usam a mesma
@@ -525,7 +582,7 @@ impl Island {
         for (ear, offset) in self.ears.iter().zip(self.ear_offsets(s)) {
             spring_to(c, ear, "Offset", Value::Vec3(offset), spring)?;
         }
-        self.layout_widgets(Some(spring))
+        self.layout_scene(Some(spring))
     }
 
     /// Leva a ilha ao estado pedido: escondida (rente ao topo), compacta ou expandida.
@@ -578,35 +635,5 @@ impl Island {
             self.scaler.SetIsVisible(false)?;
         }
         Ok(())
-    }
-
-    /// Um widget avisou que tem dados novos. Retorna `true` se a forma compacta mudou
-    /// (a janela pode precisar atualizar a região clicável).
-    pub fn on_widget_message(&mut self, index: usize) -> Result<bool> {
-        {
-            let ctx = widget_ctx!(self);
-            if let Some(widget) = self.widgets.get_mut(index) {
-                widget.update(&ctx)?;
-            }
-        }
-        let wanted = self.wanted_compact_width();
-        if (wanted - self.compact_w).abs() < 0.5 {
-            return Ok(false);
-        }
-        self.compact_w = wanted;
-        self.animate_shape(SPRING_RESIZE)?;
-        Ok(true)
-    }
-
-    /// Clique em pixels da janela. `true` = algum widget tratou.
-    pub fn click(&mut self, x: f32, y: f32) -> Result<bool> {
-        let layout = self.layout_state(None);
-        let ctx = widget_ctx!(self);
-        for widget in self.widgets.iter_mut() {
-            if widget.click(&ctx, x, y, &layout)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 }

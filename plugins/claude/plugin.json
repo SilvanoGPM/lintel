@@ -1,0 +1,23 @@
+{
+  "id": "claude",
+  "name": "Claude Code",
+  "description": "Avisa quando o Claude Code pede permissão, espera você ou termina uma tarefa, e mostra as sessões e processos ativos.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-claude.exe",
+  "icon": "E99A",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "install", "title": "Integração com o Claude Code", "description": "Adiciona hooks ao settings.json do Claude Code (com backup) para a ilha receber os avisos.", "type": "button", "label": "Instalar" },
+    { "key": "uninstall", "title": "Remover integração", "description": "Tira só os hooks da ilha; o resto do arquivo fica como está.", "type": "button", "label": "Remover" },
+    { "key": "test", "title": "Testar aviso", "description": "Mostra um aviso de exemplo na ilha.", "type": "button", "label": "Testar" },
+    { "key": "alert_permission", "title": "Avisar quando pedir permissão", "type": "toggle", "default": true },
+    { "key": "alert_idle", "title": "Avisar quando estiver esperando você", "type": "toggle", "default": true },
+    { "key": "alert_stop", "title": "Avisar quando terminar", "type": "toggle", "default": true },
+    { "key": "min_turn_s", "title": "Avisar o fim só de tarefas com pelo menos", "description": "Respostas rápidas não geram aviso.", "type": "slider", "min": 0, "max": 120, "step": 5, "default": 10, "unit": " s", "min_label": "Sempre" },
+    { "key": "keep_visible", "title": "Ilha à vista enquanto o Claude espera você", "description": "Com a opção \"visível enquanto toca mídia\" ligada, vale também para o Claude.", "type": "toggle", "default": true },
+    { "key": "show_compact", "title": "Indicador na ilha compacta", "description": "Ícone do Claude girando enquanto alguma sessão trabalha.", "type": "toggle", "default": true },
+    { "key": "sound", "title": "Som nos avisos", "type": "toggle", "default": false },
+    { "key": "settings_path", "title": "Arquivo de configurações do Claude Code", "description": "Vazio = %USERPROFILE%\\.claude\\settings.json", "type": "path", "default": "", "filter": "JSON|*.json" }
+  ]
+}

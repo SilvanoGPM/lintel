@@ -9,9 +9,13 @@
 //! (`WM_APPLY_CONFIG`), nunca no meio de um empréstimo do estado.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::time::Instant;
 
-use windows::core::{w, Result, BOOL};
+use island_sdk::{Alert, IslandState, Value as JsonValue};
+
+use windows::core::{w, Result, BOOL, HSTRING};
+use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::UI::Composition::Compositor;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -28,8 +32,9 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey, MOD_NOREPEAT,
-    TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
+    MOD_NOREPEAT, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
@@ -40,9 +45,8 @@ use crate::compositor::{scaled_s, set_animation_speed};
 use crate::config::{CompactClick, Config, Hotkey, HotkeyAction, MonitorChoice, OpenTarget, TriggerZone};
 use crate::island::{Island, Material, Metrics, SPRING_COLLAPSE, SPRING_HIDE, SPRING_RESIZE};
 use crate::render::Graphics;
-use crate::tray::{self, Tray, WM_ISLAND_TOGGLE, WM_OPEN_SETTINGS, WM_TRAY_MENU};
-use crate::widgets::media::MediaWidget;
-use crate::widgets::{Widget, WM_WIDGET};
+use crate::plugins::{Host, WM_PLUGIN};
+use crate::tray::{self, Tray, WM_ISLAND_TOGGLE, WM_OPEN_PALETTE, WM_OPEN_SETTINGS, WM_TRAY_MENU};
 
 const TIMER_EXPAND: usize = 1;
 const TIMER_HIDE: usize = 2;
@@ -55,8 +59,20 @@ const TIMER_HOTKEY_IDLE: usize = 5;
 const TIMER_POLL: usize = 6;
 /// Grava o arquivo de configurações (agrupa várias mudanças seguidas numa escrita só).
 const TIMER_SAVE: usize = 7;
+/// Fim do alerta atual.
+const TIMER_ALERT: usize = 8;
+/// Reinício de plugins que caíram.
+const TIMER_PLUGIN_RESTART: usize = 9;
+/// Relógio do cabeçalho da ilha expandida (periódico enquanto expandida).
+const TIMER_CLOCK: usize = 10;
+/// Escondida por um tempo: devolve memória ao Windows (não a cada esconder, para não
+/// pesar na próxima aparição).
+const TIMER_TRIM: usize = 11;
+const TRIM_AFTER_MS: u32 = 90_000;
 
 const HOTKEY_TOGGLE: i32 = 1;
+const HOTKEY_PALETTE: i32 = 2;
+const HOTKEY_PIN: i32 = 3;
 
 /// A tela de configurações mudou `Config`: aplica o que mudou.
 const WM_APPLY_CONFIG: u32 = WM_APP + 7;
@@ -122,6 +138,8 @@ struct State {
     /// Aberta pelo atalho: só fecha por saída do mouse depois que ele entrar nela.
     opened_by_hotkey: bool,
     hovered_since_open: bool,
+    /// Janela que tinha o foco antes de a ilha pegar o teclado (volta para ela ao fechar).
+    prev_foreground: isize,
     /// Desde quando o cursor está na zona de gatilho (ilha escondida, esperando o atraso).
     zone_since: Option<Instant>,
     /// Apareceu porque o mouse encostou na zona, mas ainda não entrou na ilha: fica visível
@@ -131,9 +149,25 @@ struct State {
     /// Tela de configurações numa página de posição/aparência: ilha fixa, compacta e arrastável.
     preview: bool,
     drag: Option<Drag>,
+    /// Arrastando a barra de uma mídia: (plugin, ação, chave da barra).
+    seek: Option<(String, String, String)>,
+    /// Plugins: processos, views e comandos.
+    host: Host,
+    /// Alertas esperando a vez (o atual fica na ilha).
+    alerts: VecDeque<(String, Alert)>,
+    alert_shown: bool,
+    palette_registered: Option<Hotkey>,
+    pin_registered: Option<Hotkey>,
+    clock_minute: u32,
+    /// A paleta está aberta (no lugar da ilha, que se esconde).
+    palette_open: bool,
 }
 
+/// Comandos recebidos por WM_COPYDATA, processados fora do envio.
+const WM_IPC: u32 = WM_APP + 31;
+
 thread_local! {
+    static PENDING_IPC: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
     static IN_RELAYOUT: Cell<bool> = const { Cell::new(false) };
 }
@@ -171,7 +205,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
             class_name,
-            w!("Dynamic Island"),
+            &HSTRING::from(crate::ipc::window_title()),
             WS_POPUP,
             0,
             0,
@@ -188,9 +222,8 @@ pub fn run() -> Result<()> {
 
         let monitor = resolve_monitor(&config.monitor, None);
         let (monitor_rect, metrics) = monitor_layout(monitor, &config);
-        // A ordem define o índice de cada widget (usado no wParam de WM_WIDGET).
-        let widgets: Vec<Box<dyn Widget>> = vec![Box::new(MediaWidget::new(hwnd, 0))];
-        let island = Island::new(hwnd, metrics, material_for(&config), widgets)?;
+        let island = Island::new(hwnd, metrics, material_for(&config))?;
+        let host = Host::new(hwnd, &config);
 
         // Vive até o fim do loop de mensagens; ao ser descartado, remove o ícone.
         let tray = Tray::new(hwnd, None)?;
@@ -211,14 +244,26 @@ pub fn run() -> Result<()> {
                 hidden_for_fullscreen: false,
                 opened_by_hotkey: false,
                 hovered_since_open: false,
+                prev_foreground: 0,
                 zone_since: None,
                 zone_reveal: false,
                 poll_running: false,
                 preview: false,
                 drag: None,
+                seek: None,
+                host,
+                alerts: VecDeque::new(),
+                alert_shown: false,
+                palette_registered: None,
+                pin_registered: None,
+                clock_minute: 0,
+                palette_open: false,
             })
         });
         with_state(register_hotkey);
+        with_state(register_palette_hotkey);
+        with_state(register_pin_hotkey);
+        refresh_content(hwnd);
 
         relayout(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -229,6 +274,9 @@ pub fn run() -> Result<()> {
         // `--settings` (ou `--settings=posicao`, etc.) abre as configurações ao iniciar.
         if let Some(arg) = std::env::args().find(|a| a.starts_with("--settings")) {
             crate::settings::open_page(arg.split_once('=').map(|(_, page)| page));
+        }
+        if let Some(arg) = std::env::args().find(|a| a == "--palette" || a.starts_with("--palette=")) {
+            crate::palette::open_with(arg.split_once('=').map(|(_, q)| q));
         }
 
         // Outro app virou o primeiro plano: reafirma o topmost, checa tela cheia e fecha a
@@ -249,7 +297,9 @@ pub fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
         crate::settings::close();
+        crate::palette::close();
         save_now();
+        with_state(|s| s.host.shutdown());
         drop(tray);
     }
     Ok(())
@@ -368,7 +418,10 @@ fn monitor_layout(handle: HMONITOR, config: &Config) -> (RECT, Metrics) {
     }
     let scale = dpi_x.max(48) as f32 / 96.0 * config.size;
     let width = (rect.right - rect.left) as f32;
-    (rect, Metrics::new(scale, width, config.position))
+    (
+        rect,
+        Metrics::new(scale, width, config.position, config.expanded_width as f32, config.compact_max_width as f32),
+    )
 }
 
 /// Recoloca a janela no monitor certo, na escala certa, e refaz a região clicável.
@@ -413,8 +466,15 @@ fn rect_region(left: i32, top: i32, right: i32, bottom: i32) -> HRGN {
 
 /// Região clicável da janela conforme o estado. Fora dela, o clique passa para o app de baixo.
 fn apply_region(hwnd: HWND) {
-    let Some((mode, metrics, shape, ear, strip)) = with_state(|s| {
-        (s.mode, s.island.metrics(), s.island.shape(false), s.island.ear_size() as i32, hidden_strip(s))
+    let Some((mode, metrics, shape, ear, strip, expanded_h)) = with_state(|s| {
+        (
+            s.mode,
+            s.island.metrics(),
+            s.island.shape(false),
+            s.island.ear_size() as i32,
+            hidden_strip(s),
+            s.island.expanded_height(),
+        )
     }) else {
         return;
     };
@@ -422,7 +482,7 @@ fn apply_region(hwnd: HWND) {
         let rgn = match mode {
             // A ilha expandida, suas orelhas e o overshoot da mola.
             Mode::Expanded => {
-                let (l, t, r, b) = metrics.expanded_bounds();
+                let (l, t, r, b) = metrics.expanded_bounds(expanded_h);
                 rect_region(l, t, r, b)
             }
             // O notch compacto + a faixa das orelhas no topo. Só retângulos: uma região GDI
@@ -445,12 +505,37 @@ fn apply_region(hwnd: HWND) {
     }
 }
 
-/// Região larga o bastante para qualquer forma (durante molas de mudança de largura).
+/// Região larga o bastante para qualquer forma durante uma mola (mudança de largura, abrir,
+/// recolher): a expandida, a compacta nova (com orelhas e folga para o "passar do ponto" da
+/// mola) e tudo o que a região atual já cobria (a forma de antes). A compacta pode ser mais
+/// larga que a expandida (mídia + vários medidores), então nenhuma das duas basta sozinha.
 fn apply_loose_region(hwnd: HWND) {
-    if let Some((l, t, r, b)) = with_state(|s| s.island.metrics().expanded_bounds()) {
-        unsafe {
-            SetWindowRgn(hwnd, Some(rect_region(l, t, r, b)), true);
+    let Some((expanded, compact, ear, scale)) = with_state(|s| {
+        (
+            s.island.metrics().expanded_bounds(crate::scene::MAX_EXPANDED_H),
+            s.island.shape(false),
+            s.island.ear_size() as i32,
+            s.island.scale(),
+        )
+    }) else {
+        return;
+    };
+    let margin = ear + (24.0 * scale).ceil() as i32;
+    let (mut l, mut t, mut r, mut b) = expanded;
+    l = l.min(compact.x as i32 - margin);
+    r = r.max((compact.x + compact.w) as i32 + margin);
+    b = b.max((compact.y + compact.h) as i32 + margin);
+    unsafe {
+        let current = CreateRectRgn(0, 0, 0, 0);
+        use windows::Win32::Graphics::Gdi::{GetRgnBox, GetWindowRgn, GDI_REGION_TYPE};
+        if GetWindowRgn(hwnd, current) != GDI_REGION_TYPE(0) {
+            let mut bx = RECT::default();
+            if GetRgnBox(current, &mut bx) != GDI_REGION_TYPE(0) && bx.right > bx.left {
+                (l, t, r, b) = (l.min(bx.left), t.min(bx.top), r.max(bx.right), b.max(bx.bottom));
+            }
         }
+        let _ = DeleteObject(current.into());
+        SetWindowRgn(hwnd, Some(rect_region(l, t, r, b)), true);
     }
 }
 
@@ -596,9 +681,13 @@ fn reveal(hwnd: HWND, handle: Option<HMONITOR>, by_zone: bool) {
 
 /// Estado de repouso: escondida, ou compacta quando algo pede a ilha sempre à vista.
 fn rest_mode(s: &State) -> Mode {
+    if s.palette_open {
+        return Mode::Hidden;
+    }
     let keep = s.preview
         || s.config.always_visible
-        || (s.config.visible_while_playing && s.island.widgets_want_visible());
+        || s.island.alert_active()
+        || (s.config.visible_while_playing && s.island.content_wants_visible());
     if keep {
         Mode::Compact
     } else {
@@ -608,6 +697,10 @@ fn rest_mode(s: &State) -> Mode {
 
 /// Muda de estado: anima a ilha e ajusta a região clicável.
 fn go(hwnd: HWND, mode: Mode) {
+    // A paleta ocupa o lugar da ilha: nada a traz de volta enquanto ela estiver aberta.
+    if mode != Mode::Hidden && with_state(|s| s.palette_open) == Some(true) {
+        return;
+    }
     let Some((prev, rest)) = with_state(|s| (std::mem::replace(&mut s.mode, mode), rest_mode(s))) else {
         return;
     };
@@ -630,14 +723,47 @@ fn go(hwnd: HWND, mode: Mode) {
             s.zone_reveal = false;
         }
         let _ = s.island.set_state(mode != Mode::Hidden, mode == Mode::Expanded);
+        s.host.set_island_state(match mode {
+            Mode::Hidden => IslandState::Hidden,
+            Mode::Compact => IslandState::Compact,
+            Mode::Expanded => IslandState::Expanded,
+        });
+        if mode != Mode::Hidden {
+            s.island.hover(None);
+        }
     });
+    unsafe {
+        if mode == Mode::Expanded {
+            // O relógio do cabeçalho: confere o minuto a cada poucos segundos.
+            with_state(|s| {
+                s.clock_minute = crate::scene::current_minute();
+                let _ = s.island.refresh_clock();
+            });
+            SetTimer(Some(hwnd), TIMER_CLOCK, 5000, None);
+        } else {
+            let _ = KillTimer(Some(hwnd), TIMER_CLOCK);
+        }
+    }
+
+    if mode != Mode::Expanded {
+        release_keyboard(hwnd);
+    }
 
     let grows = matches!((prev, mode), (_, Mode::Expanded) | (Mode::Hidden, Mode::Compact));
     if grows {
-        // A região cresce antes da animação, para o mouse não "cair" para fora dela.
-        apply_region(hwnd);
+        // A região cresce antes da animação, para o mouse não "cair" para fora dela, e cobre
+        // as duas formas enquanto a mola anda (a compacta pode ser mais larga que a expandida);
+        // a exata vem quando ela assentar.
+        apply_loose_region(hwnd);
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_SETTLE, settle_ms(), None);
+        }
     } else {
-        // A região encolhe só depois que a mola assentar.
+        // A região encolhe só depois que a mola assentar. Até lá, cobre também a forma de
+        // destino: ao recolher, a compacta pode ser mais larga que a expandida.
+        if mode != Mode::Hidden {
+            apply_loose_region(hwnd);
+        }
         unsafe {
             SetTimer(Some(hwnd), TIMER_SETTLE, settle_ms(), None);
         }
@@ -835,11 +961,103 @@ fn on_hotkey(hwnd: HWND, from_tray: bool) {
     if cursor_inside(hwnd) {
         with_state(|s| s.hovered_since_open = true);
     }
+    // Aberta pelo atalho: a ilha pega o teclado (Tab/setas/Enter/Esc), como a paleta, já com
+    // o foco no primeiro item (o botão da paleta).
+    take_keyboard(hwnd);
+    if target == Mode::Expanded {
+        with_state(|s| s.island.focus_first());
+    }
     if auto_close > 0 {
         unsafe {
             SetTimer(Some(hwnd), TIMER_HOTKEY_IDLE, auto_close * 1000, None);
         }
     }
+}
+
+/// A ilha passa a receber o teclado: tira o `WS_EX_NOACTIVATE` e vem para a frente,
+/// lembrando quem tinha o foco.
+fn take_keyboard(hwnd: HWND) {
+    if std::env::var_os("ISLAND_TEST_NOACTIVATE").is_some() {
+        return;
+    }
+    unsafe {
+        let prev = GetForegroundWindow();
+        if prev == hwnd {
+            return;
+        }
+        with_state(|s| s.prev_foreground = prev.0 as isize);
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
+}
+
+/// Devolve o teclado: a ilha volta a não pegar foco e, se ainda estava na frente, o foco
+/// volta para a janela de antes.
+fn release_keyboard(hwnd: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ex & WS_EX_NOACTIVATE.0 as isize != 0 {
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+        let prev = with_state(|s| std::mem::take(&mut s.prev_foreground)).unwrap_or(0);
+        if GetForegroundWindow() == hwnd && prev != 0 {
+            let prev = HWND(prev as *mut _);
+            if IsWindow(Some(prev)).as_bool() {
+                let _ = SetForegroundWindow(prev);
+            }
+        }
+    }
+}
+
+/// Teclas com a ilha no foco: Tab/Shift+Tab e setas andam entre os itens da expandida,
+/// Enter/Espaço ativam, Esc fecha.
+fn on_key(hwnd: HWND, vk: VIRTUAL_KEY) -> bool {
+    use crate::scene::FocusMove;
+    let Some((mode, rest, auto_close)) = with_state(|s| (s.mode, rest_mode(s), s.config.hotkey_auto_close_s)) else {
+        return false;
+    };
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let movement = match vk {
+        VK_TAB if shift => Some(FocusMove::Prev),
+        VK_TAB => Some(FocusMove::Next),
+        VK_UP => Some(FocusMove::Up),
+        VK_DOWN => Some(FocusMove::Down),
+        VK_LEFT => Some(FocusMove::Left),
+        VK_RIGHT => Some(FocusMove::Right),
+        _ => None,
+    };
+    let handled = match (mode, vk) {
+        (_, VK_ESCAPE) => {
+            go(hwnd, rest);
+            true
+        }
+        (Mode::Expanded, VK_RETURN | VK_SPACE) => {
+            if let Some((plugin, action)) = with_state(|s| s.island.focused()).flatten() {
+                dispatch_action(&plugin, &action, JsonValue::Null);
+            }
+            true
+        }
+        (Mode::Expanded, _) if movement.is_some() => {
+            with_state(|s| s.island.move_focus(movement.expect("checado")));
+            true
+        }
+        (Mode::Compact, VK_RETURN | VK_SPACE | VK_DOWN | VK_TAB) => {
+            go(hwnd, Mode::Expanded);
+            with_state(|s| s.island.focus_first());
+            true
+        }
+        _ => false,
+    };
+    // Usando o teclado: o fechamento automático recomeça a contar.
+    if handled && auto_close > 0 && with_state(|s| s.opened_by_hotkey) == Some(true) {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_HOTKEY_IDLE, auto_close * 1000, None);
+        }
+    }
+    handled
 }
 
 /// Esconde a janela enquanto houver vídeo/jogo/apresentação em tela cheia.
@@ -868,18 +1086,424 @@ fn update_fullscreen_visibility(hwnd: HWND) {
     update_poll(hwnd);
 }
 
+// --- Plugins: conteúdo, alertas e ações ------------------------------------------------------
+
+/// A forma mudou de tamanho: ajusta a região clicável conforme o estado.
+fn region_after_resize(hwnd: HWND) {
+    match with_state(|s| s.mode) {
+        // Escondida: só a faixa de gatilho muda de largura.
+        Some(Mode::Hidden) => apply_region(hwnd),
+        // Visível: libera a área durante a mola e recalcula quando assentar.
+        Some(_) => unsafe {
+            apply_loose_region(hwnd);
+            SetTimer(Some(hwnd), TIMER_SETTLE, settle_ms(), None);
+        },
+        None => {}
+    }
+}
+
+/// Recompõe o conteúdo da ilha a partir das views dos plugins.
+fn refresh_content(hwnd: HWND) {
+    let resized = with_state(|s| {
+        let content = s.host.content();
+        s.island.set_content(content).unwrap_or(false)
+    });
+    if resized == Some(true) {
+        region_after_resize(hwnd);
+    }
+    // Começou/parou de tocar: pode mudar o repouso ("visível enquanto toca mídia").
+    settle_rest(hwnd);
+}
+
+/// Escondida: devolve ao Windows os buffers da GPU (WARP, em memória) e o working set.
+/// O que for preciso volta sozinho quando a ilha aparecer.
+fn release_memory() {
+    if let Some((_, graphics)) = graphics() {
+        graphics.trim();
+    }
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Mostra o próximo alerta da fila, se nenhum estiver na ilha.
+fn show_next_alert(hwnd: HWND) {
+    let next = with_state(|s| {
+        if s.alert_shown {
+            return None;
+        }
+        let next = s.alerts.pop_front()?;
+        s.alert_shown = true;
+        let duration = next.1.duration_ms;
+        let resized = s.island.set_alert(Some(next)).unwrap_or(false);
+        Some((duration, resized))
+    })
+    .flatten();
+    let Some((duration, resized)) = next else { return };
+    if resized {
+        region_after_resize(hwnd);
+    }
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_ALERT);
+        if duration > 0 {
+            SetTimer(Some(hwnd), TIMER_ALERT, duration.max(1500), None);
+        }
+    }
+    settle_rest(hwnd);
+}
+
+/// Tira o alerta atual e mostra o próximo (ou volta ao repouso).
+fn end_alert(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), TIMER_ALERT);
+    }
+    let resized = with_state(|s| {
+        if !std::mem::take(&mut s.alert_shown) {
+            return false;
+        }
+        s.island.set_alert(None).unwrap_or(false)
+    });
+    if resized == Some(true) {
+        region_after_resize(hwnd);
+    }
+    if with_state(|s| !s.alerts.is_empty()) == Some(true) {
+        show_next_alert(hwnd);
+    } else {
+        settle_rest(hwnd);
+    }
+}
+
+fn queue_alert(hwnd: HWND, plugin: String, alert: Alert) {
+    // Mesmo id do alerta que está na ilha: troca no lugar (ex.: "pedindo permissão" vira
+    // "terminou"), com o prazo do novo. Senão, entra na fila (substituindo um igual).
+    let replaced = with_state(|s| {
+        if s.alert_shown && s.island.current_alert_is(&plugin, &alert.id) {
+            let duration = alert.duration_ms;
+            let resized = s.island.set_alert(Some((plugin, alert))).unwrap_or(false);
+            Some((duration, resized))
+        } else {
+            s.alerts.retain(|(p, a)| !(p == &plugin && a.id == alert.id));
+            s.alerts.push_back((plugin, alert));
+            None
+        }
+    })
+    .flatten();
+    if let Some((duration, resized)) = replaced {
+        if resized {
+            region_after_resize(hwnd);
+        }
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_ALERT);
+            if duration > 0 {
+                SetTimer(Some(hwnd), TIMER_ALERT, duration.max(1500), None);
+            }
+        }
+        settle_rest(hwnd);
+        return;
+    }
+    show_next_alert(hwnd);
+}
+
+fn dismiss_alert(hwnd: HWND, plugin: &str, id: &str) {
+    with_state(|s| s.alerts.retain(|(p, a)| !(p == plugin && a.id == id)));
+    let current = with_state(|s| s.alert_shown && s.island.current_alert_is(plugin, id)) == Some(true);
+    if current {
+        end_alert(hwnd);
+    }
+}
+
+/// Processa o que os plugins mandaram.
+fn on_plugin_messages(hwnd: HWND) {
+    let Some(changes) = with_state(|s| s.host.drain()) else { return };
+    if changes.content {
+        refresh_content(hwnd);
+    }
+    // Dispensas antes dos novos: "tira o antigo e mostra o novo" no mesmo lote funciona.
+    for (plugin, id) in changes.dismissed {
+        dismiss_alert(hwnd, &plugin, &id);
+    }
+    for (plugin, alert) in changes.alerts {
+        queue_alert(hwnd, plugin, alert);
+    }
+    if changes.commands {
+        crate::palette::refresh();
+    }
+    if changes.info || changes.content {
+        crate::settings::refresh();
+    }
+    if changes.restart_pending {
+        unsafe {
+            SetTimer(Some(hwnd), TIMER_PLUGIN_RESTART, 1000, None);
+        }
+    }
+}
+
+/// Uma ação da interface (nó clicado, comando, botão): `core:*` é da própria ilha; o
+/// resto vai ao plugin dono.
+pub fn dispatch_action(plugin: &str, action: &str, value: JsonValue) {
+    if plugin == "core" {
+        match action {
+            "core:palette" => crate::palette::open_from_island(),
+            "core:settings" => crate::settings::open(),
+            _ => {}
+        }
+        return;
+    }
+    unsafe {
+        // O clique veio do usuário: deixa o plugin (e o que ele abrir) vir para a frente.
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    with_state(|s| s.host.action(plugin, action, value));
+}
+
+fn register_palette_hotkey(s: &mut State) {
+    unregister_hotkey(s.hwnd, HOTKEY_PALETTE);
+    s.palette_registered = s.config.palette_hotkey.filter(|h| register_hotkey_key(s.hwnd, HOTKEY_PALETTE, *h));
+    let label = s.palette_registered.map(|h| h.to_string()).unwrap_or_default();
+    s.island.set_palette_hint(label.clone());
+    tray::set_palette_label((!label.is_empty()).then_some(label));
+}
+
+// --- API para a paleta e as configurações -----------------------------------------------------
+
+/// Roda `f` com o host de plugins.
+pub fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
+    with_state(|s| f(&mut s.host))
+}
+
+/// Liga/desliga um plugin (grava na configuração).
+pub fn set_plugin_enabled(id: &str, enabled: bool) {
+    let id = id.to_string();
+    update_config(|c| {
+        c.plugins_disabled.retain(|p| p != &id);
+        if !enabled {
+            c.plugins_disabled.push(id.clone());
+        }
+    });
+}
+
+/// Reinicia todos os plugins ligados.
+pub fn restart_plugins() {
+    with_state(|s| {
+        let ids: Vec<String> = s
+            .host
+            .slots
+            .iter()
+            .map(|slot| slot.id().to_string())
+            .filter(|id| s.config.plugin_enabled(id))
+            .collect();
+        for id in ids {
+            s.host.restart(&id);
+        }
+    });
+}
+
+/// Relê a pasta de plugins (depois de instalar/remover).
+pub fn rescan_plugins() {
+    let Some(hwnd) = with_state(|s| {
+        let config = s.config.clone();
+        s.host.rescan(&config);
+        s.hwnd
+    }) else {
+        return;
+    };
+    refresh_content(hwnd);
+    crate::palette::refresh();
+    crate::settings::refresh();
+}
+
+/// Mensagem externa para um plugin (`--send`).
+pub fn send_external(plugin: &str, data: JsonValue) {
+    with_state(|s| s.host.external(plugin, data));
+}
+
+/// Onde a paleta aparece: centro da ilha (x, px de tela), topo do monitor e escala de DPI.
+pub fn palette_anchor() -> Option<(i32, i32, f32)> {
+    with_state(|s| unsafe {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(s.hwnd, &mut r);
+        let mut dpi = (96u32, 96u32);
+        let _ = GetDpiForMonitor(s.monitor, MDT_EFFECTIVE_DPI, &mut dpi.0, &mut dpi.1);
+        (r.left + s.island.metrics().center.round() as i32, r.top, dpi.0.max(48) as f32 / 96.0)
+    })
+}
+
+/// A paleta abriu/fechou: a ilha some enquanto ela está aberta.
+pub fn set_palette_open(open: bool) {
+    let Some(hwnd) = with_state(|s| {
+        s.palette_open = open;
+        if open {
+            s.opened_by_hotkey = false;
+        }
+        s.hwnd
+    }) else {
+        return;
+    };
+    if open {
+        go(hwnd, Mode::Hidden);
+    } else {
+        settle_rest(hwnd);
+    }
+}
+
+/// Volta para a ilha expandida (Esc na paleta aberta pela lupa), com o teclado e o foco
+/// no primeiro item, como se tivesse sido aberta pelo atalho.
+pub fn return_to_island(prev_foreground: isize) {
+    let Some(hwnd) = with_state(|s| {
+        // A paleta está terminando de fechar: já não ocupa o lugar da ilha.
+        s.palette_open = false;
+        s.opened_by_hotkey = true;
+        s.hovered_since_open = false;
+        s.zone_reveal = false;
+        s.hwnd
+    }) else {
+        return;
+    };
+    go(hwnd, Mode::Expanded);
+    if cursor_inside(hwnd) {
+        with_state(|s| s.hovered_since_open = true);
+    }
+    take_keyboard(hwnd);
+    // Ao fechar a ilha, o foco volta para a janela de antes da paleta (não para a paleta).
+    with_state(|s| {
+        if prev_foreground != 0 {
+            s.prev_foreground = prev_foreground;
+        }
+        s.island.focus_first();
+    });
+}
+
+/// Abre/fecha a ilha (como o atalho).
+pub fn toggle_island() {
+    if let Some(hwnd) = with_state(|s| s.hwnd) {
+        on_hotkey(hwnd, true);
+    }
+}
+
+/// Expande a ilha (ex.: o app foi aberto de novo).
+pub fn show_island() {
+    if let Some(hwnd) = with_state(|s| s.hwnd) {
+        on_hotkey(hwnd, true);
+    }
+}
+
+/// Expande a ilha se ainda não estiver expandida (`--expand`).
+pub fn expand_island() {
+    if let Some((hwnd, mode)) = with_state(|s| (s.hwnd, s.mode)) {
+        if mode != Mode::Expanded {
+            on_hotkey(hwnd, true);
+        }
+    }
+}
+
+/// O atalho da paleta está registrado?
+pub fn palette_hotkey_registered() -> bool {
+    with_state(|s| s.config.palette_hotkey.is_none() || s.palette_registered == s.config.palette_hotkey)
+        .unwrap_or(false)
+}
+
+/// Tenta trocar o atalho da paleta. Se a combinação estiver em uso, mantém o anterior.
+pub fn try_set_palette_hotkey(hotkey: Option<Hotkey>) -> bool {
+    let ok = with_state(|s| {
+        unregister_hotkey(s.hwnd, HOTKEY_PALETTE);
+        let ok = hotkey.is_none_or(|h| register_hotkey_key(s.hwnd, HOTKEY_PALETTE, h));
+        if ok {
+            s.dirty |= s.config.palette_hotkey != hotkey;
+            s.config.palette_hotkey = hotkey;
+            s.applied.palette_hotkey = hotkey;
+        }
+        register_palette_hotkey(s);
+        ok
+    })
+    .unwrap_or(false);
+    post_apply();
+    ok
+}
+
+fn register_pin_hotkey(s: &mut State) {
+    unregister_hotkey(s.hwnd, HOTKEY_PIN);
+    s.pin_registered = s.config.pin_hotkey.filter(|h| register_hotkey_key(s.hwnd, HOTKEY_PIN, *h));
+}
+
+/// O atalho de fixar está registrado?
+pub fn pin_hotkey_registered() -> bool {
+    with_state(|s| s.config.pin_hotkey.is_none() || s.pin_registered == s.config.pin_hotkey).unwrap_or(false)
+}
+
+/// Tenta trocar o atalho de fixar. Se a combinação estiver em uso, mantém o anterior.
+pub fn try_set_pin_hotkey(hotkey: Option<Hotkey>) -> bool {
+    let ok = with_state(|s| {
+        unregister_hotkey(s.hwnd, HOTKEY_PIN);
+        let ok = hotkey.is_none_or(|h| register_hotkey_key(s.hwnd, HOTKEY_PIN, h));
+        if ok {
+            s.dirty |= s.config.pin_hotkey != hotkey;
+            s.config.pin_hotkey = hotkey;
+            s.applied.pin_hotkey = hotkey;
+        }
+        register_pin_hotkey(s);
+        ok
+    })
+    .unwrap_or(false);
+    post_apply();
+    ok
+}
+
+pub fn suspend_pin_hotkey(suspend: bool) {
+    with_state(|s| {
+        if suspend {
+            unregister_hotkey(s.hwnd, HOTKEY_PIN);
+            s.pin_registered = None;
+        } else {
+            register_pin_hotkey(s);
+        }
+    });
+}
+
+/// Fixa a ilha (sempre visível) ou a solta (volta a se esconder).
+pub fn toggle_pin() {
+    update_config(|c| c.always_visible = !c.always_visible);
+}
+
+/// Desliga os dois atalhos enquanto a tela de configurações grava um novo.
+pub fn suspend_palette_hotkey(suspend: bool) {
+    with_state(|s| {
+        if suspend {
+            unregister_hotkey(s.hwnd, HOTKEY_PALETTE);
+            s.palette_registered = None;
+        } else {
+            register_palette_hotkey(s);
+        }
+    });
+}
+
 // --- Configurações --------------------------------------------------------------------------
 
 fn register_hotkey(s: &mut State) {
-    unsafe {
-        let _ = UnregisterHotKey(Some(s.hwnd), HOTKEY_TOGGLE);
-    }
+    unregister_hotkey(s.hwnd, HOTKEY_TOGGLE);
     s.hotkey_registered = s.config.toggle_hotkey.filter(|h| try_register(s.hwnd, *h));
     tray::set_hotkey_label(s.hotkey_registered.map(|h| h.to_string()));
 }
 
 fn try_register(hwnd: HWND, hotkey: Hotkey) -> bool {
-    unsafe { RegisterHotKey(Some(hwnd), HOTKEY_TOGGLE, hotkey.modifiers | MOD_NOREPEAT, hotkey.key.0 as u32).is_ok() }
+    register_hotkey_key(hwnd, HOTKEY_TOGGLE, hotkey)
+}
+
+/// Registra o atalho `id`: `RegisterHotKey`, ou o gancho da Win sozinha (que manda o mesmo
+/// `WM_HOTKEY`).
+fn register_hotkey_key(hwnd: HWND, id: i32, hotkey: Hotkey) -> bool {
+    if hotkey.is_win_tap() {
+        crate::winkey::set(hwnd, id, true)
+    } else {
+        unsafe { RegisterHotKey(Some(hwnd), id, hotkey.modifiers | MOD_NOREPEAT, hotkey.key.0 as u32).is_ok() }
+    }
+}
+
+fn unregister_hotkey(hwnd: HWND, id: i32) {
+    unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), id);
+    }
+    crate::winkey::set(hwnd, id, false);
 }
 
 /// Aplica as diferenças entre a configuração já aplicada e a atual.
@@ -899,7 +1523,29 @@ fn apply_config(hwnd: HWND) {
     if old.toggle_hotkey != new.toggle_hotkey {
         with_state(register_hotkey);
     }
-    if old.monitor != new.monitor || old.size != new.size || old.position != new.position {
+    if old.palette_hotkey != new.palette_hotkey {
+        with_state(register_palette_hotkey);
+    }
+    if old.pin_hotkey != new.pin_hotkey {
+        with_state(register_pin_hotkey);
+    }
+    if old.plugins_disabled != new.plugins_disabled {
+        with_state(|s| {
+            s.host.rescan(&new);
+            // Religado pelo usuário: tenta de novo mesmo se tinha desistido (falhas seguidas).
+            for id in old.plugins_disabled.iter().filter(|id| !new.plugins_disabled.contains(id)) {
+                s.host.set_enabled(id, true);
+            }
+        });
+        refresh_content(hwnd);
+        crate::palette::refresh();
+    }
+    if old.monitor != new.monitor
+        || old.size != new.size
+        || old.position != new.position
+        || old.expanded_width != new.expanded_width
+        || old.compact_max_width != new.compact_max_width
+    {
         relayout(hwnd);
     } else {
         apply_region(hwnd);
@@ -964,9 +1610,7 @@ pub fn hotkey_registered() -> bool {
 /// Tenta trocar o atalho. Se a combinação estiver em uso, mantém o anterior e retorna `false`.
 pub fn try_set_hotkey(hotkey: Option<Hotkey>) -> bool {
     let ok = with_state(|s| {
-        unsafe {
-            let _ = UnregisterHotKey(Some(s.hwnd), HOTKEY_TOGGLE);
-        }
+        unregister_hotkey(s.hwnd, HOTKEY_TOGGLE);
         let ok = hotkey.is_none_or(|h| try_register(s.hwnd, h));
         if ok {
             s.dirty |= s.config.toggle_hotkey != hotkey;
@@ -988,9 +1632,7 @@ pub fn try_set_hotkey(hotkey: Option<Hotkey>) -> bool {
 pub fn suspend_hotkey(suspend: bool) {
     with_state(|s| {
         if suspend {
-            unsafe {
-                let _ = UnregisterHotKey(Some(s.hwnd), HOTKEY_TOGGLE);
-            }
+            unregister_hotkey(s.hwnd, HOTKEY_TOGGLE);
             s.hotkey_registered = None;
         } else {
             register_hotkey(s);
@@ -1067,6 +1709,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONDOWN => {
             let (x, y) = point_from_lparam(lparam);
+            // Barra arrastável (posição da mídia): segue o mouse até soltar.
+            let seek = with_state(|s| {
+                if s.mode != Mode::Expanded {
+                    return false;
+                }
+                let Some(hit) = s.island.seek_at(x, y) else { return false };
+                let frac = s.island.seek_fraction(&hit.2, x);
+                s.island.seek_preview(&hit.2, frac);
+                s.seek = Some(hit);
+                true
+            });
+            if seek == Some(true) {
+                SetCapture(hwnd);
+                return LRESULT(0);
+            }
             let grabbed = with_state(|s| {
                 let shape = s.island.current_shape();
                 if s.preview && s.mode == Mode::Compact && shape.contains(x, y) {
@@ -1083,7 +1740,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_CAPTURECHANGED => {
-            with_state(|s| s.drag = None);
+            with_state(|s| {
+                s.drag = None;
+                // Perdeu o mouse no meio do arrasto: desiste (a barra volta para a posição real).
+                if let Some((_, _, key)) = s.seek.take() {
+                    s.island.seek_preview(&key, None);
+                }
+            });
             LRESULT(0)
         }
 
@@ -1091,6 +1754,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = point_from_lparam(lparam);
             if with_state(|s| s.drag.is_some()) == Some(true) {
                 drag_to(hwnd, x);
+                return LRESULT(0);
+            }
+            let seeking = with_state(|s| {
+                let Some((_, _, key)) = s.seek.clone() else { return false };
+                let frac = s.island.seek_fraction(&key, x);
+                s.island.seek_preview(&key, frac);
+                true
+            });
+            if seeking == Some(true) {
                 return LRESULT(0);
             }
             let Some((first, mode, inside, reveal_delay, hover_expand, expand_delay)) = with_state(|s| {
@@ -1124,6 +1796,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if first {
                 track_mouse_leave(hwnd);
             }
+            if mode != Mode::Hidden {
+                with_state(|s| s.island.hover(inside.then_some((x, y))));
+            }
             if inside {
                 let _ = KillTimer(Some(hwnd), TIMER_HIDE);
                 match mode {
@@ -1152,7 +1827,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if with_state(|s| s.drag.is_some()) == Some(true) {
                 return LRESULT(0);
             }
-            with_state(|s| s.tracking_mouse = false);
+            with_state(|s| {
+                s.tracking_mouse = false;
+                s.island.hover(None);
+            });
             let _ = KillTimer(Some(hwnd), TIMER_EXPAND);
             schedule_hide(hwnd);
             LRESULT(0)
@@ -1167,6 +1845,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 TIMER_POLL => {
                     poll_tick(hwnd);
+                    return LRESULT(0);
+                }
+                TIMER_CLOCK => {
+                    with_state(|s| {
+                        let minute = crate::scene::current_minute();
+                        if std::mem::replace(&mut s.clock_minute, minute) != minute {
+                            let _ = s.island.refresh_clock();
+                        }
+                    });
                     return LRESULT(0);
                 }
                 _ => {}
@@ -1194,17 +1881,81 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 TIMER_SETTLE => {
                     apply_region(hwnd);
-                    with_state(|s| s.island.on_settled());
+                    let hidden = with_state(|s| {
+                        let _ = s.island.on_settled();
+                        s.mode == Mode::Hidden
+                    });
+                    if hidden == Some(true) {
+                        SetTimer(Some(hwnd), TIMER_TRIM, TRIM_AFTER_MS, None);
+                    }
                 }
                 TIMER_SAVE => save_now(),
+                TIMER_TRIM => {
+                    let _ = KillTimer(Some(hwnd), TIMER_TRIM);
+                    let still_hidden = with_state(|s| s.mode == Mode::Hidden && !s.palette_open) == Some(true);
+                    if still_hidden && !crate::settings::is_open() {
+                        release_memory();
+                    }
+                }
+                TIMER_ALERT => {
+                    // Com o mouse em cima, o alerta espera mais um pouco.
+                    if cursor_inside(hwnd) {
+                        SetTimer(Some(hwnd), TIMER_ALERT, 1500, None);
+                    } else {
+                        end_alert(hwnd);
+                    }
+                }
+                TIMER_PLUGIN_RESTART => {
+                    if with_state(|s| s.host.restart_due()) == Some(true) {
+                        SetTimer(Some(hwnd), TIMER_PLUGIN_RESTART, 1000, None);
+                    }
+                    refresh_content(hwnd);
+                }
                 _ => {}
             }
             LRESULT(0)
         }
 
         WM_HOTKEY => {
-            if wparam.0 as i32 == HOTKEY_TOGGLE {
-                on_hotkey(hwnd, false);
+            match wparam.0 as i32 {
+                HOTKEY_TOGGLE => on_hotkey(hwnd, false),
+                HOTKEY_PALETTE => crate::palette::toggle(),
+                HOTKEY_PIN => toggle_pin(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+
+        WM_OPEN_PALETTE => {
+            crate::palette::open();
+            LRESULT(0)
+        }
+
+        WM_PLUGIN => {
+            on_plugin_messages(hwnd);
+            LRESULT(0)
+        }
+
+        // Outra instância (ou o hook do Claude Code) mandou um comando.
+        WM_COPYDATA => {
+            let data = &*(lparam.0 as *const COPYDATASTRUCT);
+            if data.dwData == crate::ipc::COPYDATA_COMMAND && !data.lpData.is_null() {
+                let bytes = std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize);
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    // Processa depois de responder (quem mandou está esperando).
+                    let text = text.to_string();
+                    PENDING_IPC.with(|p| p.borrow_mut().push(text));
+                    let _ = PostMessageW(Some(hwnd), WM_IPC, WPARAM(0), LPARAM(0));
+                }
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
+
+        WM_IPC => {
+            let pending: Vec<String> = PENDING_IPC.with(|p| p.borrow_mut().drain(..).collect());
+            for text in pending {
+                crate::ipc::handle(&text);
             }
             LRESULT(0)
         }
@@ -1227,6 +1978,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_LBUTTONUP => {
             let _ = KillTimer(Some(hwnd), TIMER_EXPAND);
+            // Soltou a barra: a mídia vai para a posição escolhida.
+            let (ux, _) = point_from_lparam(lparam);
+            let seek = with_state(|s| {
+                let (plugin, action, key) = s.seek.take()?;
+                let frac = s.island.seek_fraction(&key, ux);
+                Some((plugin, action, key, frac))
+            })
+            .flatten();
+            if let Some((plugin, action, key, frac)) = seek {
+                let _ = ReleaseCapture();
+                if let Some(f) = frac {
+                    dispatch_action(&plugin, &action, JsonValue::from(f as f64));
+                }
+                // Mantém a posição escolhida até o plugin mandar a nova (sem pular de volta).
+                with_state(|s| s.island.seek_preview(&key, frac));
+                with_state(|s| s.island.seek_preview(&key, None));
+                return LRESULT(0);
+            }
             // Fim de um arrasto: não é clique.
             let drag = with_state(|s| s.drag.take()).flatten();
             if drag.is_some() {
@@ -1237,47 +2006,61 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             let (x, y) = point_from_lparam(lparam);
-            match with_state(|s| (s.mode, s.config.compact_click)) {
+            let target = with_state(|s| s.island.click(x, y)).flatten();
+            match with_state(|s| (s.mode, s.config.compact_click, s.alert_shown)) {
                 // Clique na faixa do topo (escondida): expande na hora.
-                Some((Mode::Hidden, _)) => go(hwnd, Mode::Expanded),
-                Some((Mode::Compact, click)) => {
-                    let handled = click == CompactClick::PlayPause
-                        && with_state(|s| s.island.primary_action()).and_then(|r| r.ok()) == Some(true);
-                    if !handled {
-                        go(hwnd, Mode::Expanded);
+                Some((Mode::Hidden, _, _)) => go(hwnd, Mode::Expanded),
+                // Alerta: a ação dele (ex.: ir para o terminal) e some.
+                Some((Mode::Compact, _, true)) => {
+                    if let Some((plugin, action)) = target {
+                        dispatch_action(&plugin, &action, JsonValue::Null);
+                    }
+                    end_alert(hwnd);
+                }
+                Some((Mode::Compact, click, false)) => {
+                    if let Some((plugin, action)) = target {
+                        dispatch_action(&plugin, &action, JsonValue::Null);
+                    } else {
+                        let handled = click == CompactClick::PlayPause
+                            && with_state(|s| {
+                                AllowSetForegroundWindow(ASFW_ANY).ok();
+                                s.host.primary()
+                            }) == Some(true);
+                        if !handled {
+                            go(hwnd, Mode::Expanded);
+                        }
                     }
                 }
-                // Expandida: o clique vai para os widgets (ex.: play/pause).
-                Some((Mode::Expanded, _)) => {
-                    with_state(|s| s.island.click(x, y));
+                // Expandida: o clique vai para o plugin dono do elemento.
+                Some((Mode::Expanded, _, _)) => {
+                    if let Some((plugin, action)) = target {
+                        dispatch_action(&plugin, &action, JsonValue::Null);
+                    }
                 }
                 None => {}
             }
             LRESULT(0)
         }
 
-        WM_WIDGET => {
-            let compact_changed = with_state(|s| s.island.on_widget_message(wparam.0))
-                .and_then(|r| r.ok())
-                .unwrap_or(false);
-            if compact_changed {
-                match with_state(|s| s.mode) {
-                    // Escondida: só a faixa de gatilho muda de largura.
-                    Some(Mode::Hidden) => apply_region(hwnd),
-                    // Compacta: libera a área durante a mola e recalcula quando assentar.
-                    Some(Mode::Compact) => {
-                        apply_loose_region(hwnd);
-                        SetTimer(Some(hwnd), TIMER_SETTLE, settle_ms(), None);
-                    }
-                    _ => {}
-                }
+        // Botão direito na ilha: o mesmo menu da bandeja, na posição do cursor.
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            if on_key(hwnd, VIRTUAL_KEY(wparam.0 as u16)) {
+                return LRESULT(0);
             }
-            // Começou/parou de tocar: pode mudar o repouso ("visível enquanto toca mídia").
-            settle_rest(hwnd);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        // Perdeu o foco (o usuário clicou em outro lugar): volta a não pegar foco.
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE.0 as isize);
+            with_state(|s| {
+                s.prev_foreground = 0;
+                s.island.clear_focus();
+            });
             LRESULT(0)
         }
 
-        // Botão direito na ilha: o mesmo menu da bandeja, na posição do cursor.
         WM_RBUTTONUP => {
             if let Some(tray) = with_state(|s| s.tray) {
                 let _ = PostMessageW(Some(tray), WM_TRAY_MENU, WPARAM(0), LPARAM(0));

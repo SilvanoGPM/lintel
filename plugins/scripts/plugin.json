@@ -1,0 +1,26 @@
+{
+  "id": "scripts",
+  "name": "Scripts",
+  "description": "Roda seus scripts (.bat, .cmd, .ps1, .exe) pela paleta de comandos ou por botões na ilha.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-scripts.exe",
+  "icon": "E756",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "scripts", "title": "Scripts", "type": "list", "item_title": "name", "item_subtitle": "path", "add_label": "Adicionar script", "add_pick": "path",
+      "fields": [
+        { "key": "name", "title": "Nome", "type": "text", "placeholder": "Nome do script" },
+        { "key": "path", "title": "Arquivo", "type": "path", "filter": "Scripts|*.bat;*.cmd;*.ps1;*.exe;*.lnk" },
+        { "key": "args", "title": "Argumentos", "type": "text" },
+        { "key": "cwd", "title": "Pasta de trabalho", "description": "Vazio = a pasta do script.", "type": "path", "folder": true },
+        { "key": "description", "title": "Descrição", "type": "text" },
+        { "key": "icon", "title": "Ícone", "description": "Um emoji, como 🚀.", "type": "text" },
+        { "key": "show_window", "title": "Mostrar a janela do console", "type": "toggle", "default": false },
+        { "key": "confirm", "title": "Pedir confirmação antes de rodar", "type": "toggle", "default": false },
+        { "key": "pinned", "title": "Botão na ilha expandida", "type": "toggle", "default": true }
+      ] },
+    { "key": "import", "title": "Importar do Raycast", "description": "Lê os scripts de uma pasta usando os metadados @raycast (título, ícone, descrição, confirmação).", "type": "button", "label": "Escolher pasta…", "pick": "folder" },
+    { "key": "notify", "title": "Avisar quando um script terminar", "type": "toggle", "default": true }
+  ]
+}

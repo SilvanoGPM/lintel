@@ -1,0 +1,21 @@
+[package]
+name = "island-favorites"
+version = "1.0.0"
+edition = "2021"
+description = "Plugin de pastas favoritas da Dynamic Island (Windows e WSL; Explorer, VS Code, Zed, Cursor, Terminal)"
+
+[dependencies]
+island-sdk = { workspace = true }
+serde_json = { workspace = true }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }

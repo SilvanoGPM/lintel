@@ -1,0 +1,16 @@
+{
+  "id": "media",
+  "name": "Mídia",
+  "description": "O que está tocando (Spotify, navegadores e players do Windows), com capa, progresso e controles.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-media.exe",
+  "icon": "E8D6",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "show_compact", "title": "Capa e equalizer na ilha compacta", "description": "Com algo tocando, a ilha compacta mostra a capa à esquerda e o equalizer à direita.", "type": "toggle", "default": true },
+    { "key": "compact_title", "title": "Título na ilha compacta", "description": "Ao lado da capa, numa linha curta (o resto vira \"…\").", "type": "toggle", "default": true },
+    { "key": "show_progress", "title": "Barra de progresso", "description": "Na ilha expandida, abaixo do título.", "type": "toggle", "default": true },
+    { "key": "show_paused", "title": "Mostrar mídia pausada", "description": "Mantém a capa na ilha mesmo com a música pausada.", "type": "toggle", "default": true }
+  ]
+}

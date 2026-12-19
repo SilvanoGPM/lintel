@@ -26,6 +26,9 @@ use windows_numerics::Matrix3x2;
 #[derive(Clone)]
 pub struct Graphics {
     dwrite: IDWriteFactory,
+    /// Algarismos tabulares (todos com a mesma largura): "16%" e "18%" ocupam o mesmo espaço,
+    /// e números que mudam (medidores, relógio, progresso) não empurram o que está ao lado.
+    tabular: Option<IDWriteTypography>,
     wic: IWICImagingFactory,
     device: CompositionGraphicsDevice,
     dxgi: IDXGIDevice,
@@ -87,7 +90,10 @@ impl Graphics {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let wic: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            Ok(Self { dwrite, wic, device, dxgi })
+            let tabular = dwrite.CreateTypography().ok().filter(|t| {
+                t.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 }).is_ok()
+            });
+            Ok(Self { dwrite, tabular, wic, device, dxgi })
         }
     }
 
@@ -243,11 +249,22 @@ impl Graphics {
         }
     }
 
+    /// Layout com algarismos tabulares (a medida e o desenho usam sempre o mesmo).
+    fn layout(&self, wide: &[u16], format: &IDWriteTextFormat, w: f32, h: f32) -> Result<IDWriteTextLayout> {
+        unsafe {
+            let layout = self.dwrite.CreateTextLayout(wide, format, w, h)?;
+            if let Some(t) = &self.tabular {
+                let _ = layout.SetTypography(t, DWRITE_TEXT_RANGE { startPosition: 0, length: wide.len() as u32 });
+            }
+            Ok(layout)
+        }
+    }
+
     /// Largura (DIPs) que o texto ocupa numa linha.
     pub fn measure(&self, format: &IDWriteTextFormat, text: &str) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let Ok(layout) = self.dwrite.CreateTextLayout(&wide, format, 10_000.0, 1_000.0) else {
+            let Ok(layout) = self.layout(&wide, format, 10_000.0, 1_000.0) else {
                 return 0.0;
             };
             let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -255,6 +272,108 @@ impl Graphics {
                 Ok(()) => metrics.widthIncludingTrailingWhitespace,
                 Err(_) => 0.0,
             }
+        }
+    }
+
+    /// Altura (DIPs) do texto quebrado em linhas na largura `width` (com a quebra do formato).
+    pub fn measure_height(&self, format: &IDWriteTextFormat, text: &str, width: f32) -> f32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = self.layout(&wide, format, width.max(1.0), 10_000.0) else {
+                return 0.0;
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            match layout.GetMetrics(&mut metrics) {
+                Ok(()) => metrics.height,
+                Err(_) => 0.0,
+            }
+        }
+    }
+
+    /// Layout de texto numa caixa `max_w` × `max_h` (DIPs). Com `wrap`, quebra linhas; o
+    /// que não couber termina em "…".
+    pub fn text_layout(
+        &self,
+        format: &IDWriteTextFormat,
+        text: &str,
+        max_w: f32,
+        max_h: f32,
+        wrap: bool,
+    ) -> Result<IDWriteTextLayout> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = self.layout(&wide, format, max_w.max(1.0), max_h.max(1.0))?;
+            if wrap {
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            }
+            Ok(layout)
+        }
+    }
+
+    /// (largura, altura, linhas) que o layout ocupa.
+    pub fn layout_metrics(layout: &IDWriteTextLayout) -> (f32, f32, u32) {
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            if layout.GetMetrics(&mut m).is_err() {
+                return (0.0, 0.0, 0);
+            }
+        }
+        (m.widthIncludingTrailingWhitespace, m.height, m.lineCount)
+    }
+
+    pub fn draw_layout(ctx: &ID2D1DeviceContext, layout: &IDWriteTextLayout, x: f32, y: f32, color: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let brush = ctx.CreateSolidColorBrush(&color, None)?;
+            ctx.DrawTextLayout(
+                windows_numerics::Vector2 { X: x, Y: y },
+                layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+        Ok(())
+    }
+
+    /// Desenha um documento SVG ocupando `w` × `h` (DIPs). Requer Windows 10 1703+.
+    pub fn draw_svg(ctx: &ID2D1DeviceContext, data: &str, w: f32, h: f32) -> Result<()> {
+        unsafe {
+            let dc5: ID2D1DeviceContext5 = ctx.cast()?;
+            let stream = windows::Win32::UI::Shell::SHCreateMemStream(Some(data.as_bytes()))
+                .ok_or_else(windows::core::Error::empty)?;
+            let doc = dc5.CreateSvgDocument(&stream, D2D_SIZE_F { width: w, height: h })?;
+            dc5.DrawSvgDocument(&doc);
+        }
+        Ok(())
+    }
+
+    /// Desenha a imagem cobrindo a área (recorte central, como `object-fit: cover`).
+    pub fn draw_cover(dc: &ID2D1DeviceContext, image: &IWICBitmap, w: f32, h: f32) -> Result<()> {
+        unsafe {
+            let bitmap = dc.CreateBitmapFromWicBitmap(image, None)?;
+            let (mut iw, mut ih) = (0u32, 0u32);
+            image.GetSize(&mut iw, &mut ih)?;
+            let (iw, ih) = (iw as f32, ih as f32);
+            let k = (w / iw).max(h / ih);
+            let (sw, sh) = (w / k, h / k);
+            let src = rect((iw - sw) / 2.0, (ih - sh) / 2.0, sw, sh);
+            dc.DrawBitmap(
+                &bitmap,
+                Some(&rect(0.0, 0.0, w, h)),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                Some(&src),
+                None,
+            );
+        }
+        Ok(())
+    }
+
+    /// Bitmap D2D a partir de pixels BGRA pré-multiplicados (ícones de apps, por ex.).
+    pub fn bitmap_from_bgra(&self, pixels: &[u8], w: u32, h: u32) -> Result<IWICBitmap> {
+        unsafe {
+            self.wic
+                .CreateBitmapFromMemory(w, h, &GUID_WICPixelFormat32bppPBGRA, w * 4, pixels)
         }
     }
 
@@ -266,9 +385,18 @@ impl Graphics {
             let decoder =
                 self.wic
                     .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
-            let frame = decoder.GetFrame(0)?;
+            // Arquivos com vários tamanhos (.ico): o maior.
+            let mut frame = decoder.GetFrame(0)?;
             let (mut w, mut h) = (0u32, 0u32);
             frame.GetSize(&mut w, &mut h)?;
+            for i in 1..decoder.GetFrameCount().unwrap_or(1).min(16) {
+                if let Ok(f) = decoder.GetFrame(i) {
+                    let (mut fw, mut fh) = (0u32, 0u32);
+                    if f.GetSize(&mut fw, &mut fh).is_ok() && fw * fh > w * h {
+                        (frame, w, h) = (f, fw, fh);
+                    }
+                }
+            }
 
             let source: IWICBitmapSource = if w.max(h) > max_px {
                 let k = max_px as f32 / w.max(h) as f32;

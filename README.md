@@ -1,76 +1,209 @@
 # Dynamic Island para Windows (protótipo)
 
-Um "notch" preto colado no topo da tela, centralizado, por cima dos outros apps, com cantos côncavos ("orelhas") ligando-o à borda da tela. Ele fica escondido e cresce a partir do topo quando o mouse encosta lá. Mostra a mídia tocando no momento (Spotify, navegadores e qualquer player que publique nos controles de mídia do Windows).
+Um "notch" preto colado no topo da tela, por cima dos outros apps, com cantos côncavos ("orelhas") ligando-o à borda. Fica escondido e cresce a partir do topo quando o mouse encosta lá.
 
-- **Stack:** Rust + `Windows.UI.Composition` (Visual Layer) + Direct2D/DirectWrite + WIC, com a crate `windows`.
-- **Leve:** ~8 MB de working set privado (coluna "Memória" do Gerenciador de Tarefas), CPU praticamente zero parada. A janela de configurações soma ~3,5 MB enquanto está aberta e devolve quase tudo ao fechar.
-- **Animações:** molas físicas amostradas em keyframes. Rodam no compositor (DWM), fora da thread do app.
-- **Visual:** preto sólido com bordas suavizadas (antialiasing) e orelhas sem emenda. Opacidade e blur do que está atrás (`HostBackdropBrush`) são ajustáveis nas configurações.
+O núcleo é mínimo: a ilha, a **paleta de comandos**, as configurações e um **host de plugins**. Todo o conteúdo (mídia, recursos do sistema, scripts, Claude Code, favoritos) vem de plugins, que são programas separados. Você liga, desliga, instala e remove cada um.
+
+- **Stack:** Rust + `Windows.UI.Composition` + Direct2D/DirectWrite + WIC, com a crate `windows`.
+- **Leve:** medido como no Gerenciador de Tarefas (memória privada), com os 5 plugins ligados, ~23 MB no total com a ilha escondida:
+
+  | Processo | Memória |
+  |---|---|
+  | ilha (`dynamic-island.exe`) | ~12–16 MB |
+  | recursos do sistema | ~7 MB (contadores de GPU do Windows) |
+  | mídia | ~1,5 MB |
+  | Claude Code | ~1 MB |
+  | favoritos, scripts | < 1 MB cada |
+
+  Plugin desligado não roda e não gasta nada. CPU praticamente zero parada.
+- **Animações:** molas físicas que rodam no compositor (DWM), fora da thread do app.
 
 ## Rodar
 
 ```powershell
-cargo run --release
+cargo build --release      # compila a ilha e os plugins (workspace)
+.\target\release\dynamic-island.exe
 ```
 
-- Encoste o mouse no topo da tela (no centro): o notch cresce a partir da borda. Tire o mouse e ele recolhe.
-- Clique no notch para expandir. Com ele expandido, os botões ⏮ ⏯ ⏭ controlam a mídia.
-- **Win+Backspace** (padrão, configurável) abre/fecha a ilha expandida de qualquer lugar. Se ninguém passar o mouse nela, fecha sozinha em 5 s ou quando você trocar de app.
-- **Ícone na bandeja:** clique abre/fecha a ilha; o menu tem "Abrir ilha", "Configurações…", "Iniciar com o Windows" e "Sair". No Windows 11 ele começa no menu de ícones ocultos (setinha "^"); arraste-o para a barra para deixá-lo sempre visível.
-- **Botão direito** na ilha abre o mesmo menu.
-- A ilha some sozinha quando há um app em tela cheia (vídeo, jogo, apresentação).
+- Encoste o mouse no topo da tela: o notch cresce a partir da borda. Clique para expandir.
+- **Atalho da ilha** (padrão Win+Backspace, configurável): abre/fecha a ilha expandida.
+- **Atalho da paleta** (padrão Win+Shift+F12, configurável): abre a paleta de comandos.
+- **Atalho de fixar** (sem padrão, configurável): fixa a ilha à vista ou a solta, alternando
+  "Sempre visível". Também na paleta: "Fixar ou soltar a ilha".
+- **Win sozinha**: qualquer um dos dois atalhos pode ser só a tecla Win (grave apertando e
+  soltando a Win). Um gancho de teclado percebe a Win apertada e solta sem outra tecla no
+  meio, dispara o atalho e impede o menu Iniciar de abrir; combinações como Win+E e Win+D
+  continuam normais. O menu Iniciar segue acessível pelo botão da barra ou por Ctrl+Esc.
+- **Ícone na bandeja:** clique abre/fecha a ilha. O menu tem "Paleta de comandos", "Configurações…", "Iniciar com o Windows" e "Sair". **Botão direito** na ilha abre o mesmo menu.
+- A ilha some sozinha com um app em tela cheia.
 
-### Configurações
+## Paleta de comandos
 
-"Configurações…" no menu (bandeja ou botão direito na ilha), ou `dynamic-island.exe --settings` (aceita `--settings=posicao`, `=aparencia`, `=atalho`...). Tudo vale na hora; não há "Salvar". O arquivo fica em `%APPDATA%\dynamic-island\config.toml` e pode ser editado à mão (linhas inválidas voltam ao padrão sem afetar as outras).
+Uma caixa de busca no topo da tela (estilo Raycast/PowerToys Run). Busca aproximada por iniciais e começo de palavras ("vsc" acha "Visual Studio Code"). Encontra:
+
+- **Comandos dos plugins:** tocar/pausar, rodar um script, abrir um favorito no VS Code/Zed/Explorer/Terminal, ir para uma sessão do Claude, abrir o Gerenciador de Tarefas...
+- **A própria ilha:** abrir, cada página de configurações, cada plugin, instalar plugin, reiniciar plugins.
+- **Windows:** apps instalados (com ícone), páginas das Configurações do Windows (Bluetooth, som, tela...), ações do sistema (bloquear, suspender, reiniciar, desligar).
+- **Calculadora:** digite uma conta (`2+2*10`); Enter copia o resultado.
+
+↑↓ navegam, Enter executa, Esc fecha (aberta pela lupa da ilha expandida, o Esc volta para a ilha). Ações marcadas com "pedir confirmação" precisam de Enter duas vezes.
+
+**Ordem:** sem nada digitado, os mais usados vêm primeiro (uso recente e frequente), depois os fixados pelos plugins (scripts e favoritos marcados "na ilha expandida"). Buscando, o uso só empurra para cima o que já casa bem com o texto, para um acerto fraco não passar na frente de um bom. A lista se atualiza sozinha quando os plugins mudam os comandos deles, sem tirar a seleção do item em que você está.
+
+## Teclado na ilha
+
+Aberta pelo atalho, a ilha pega o teclado (como a paleta) e o devolve para a janela de antes ao fechar:
+
+- **Tab / Shift+Tab:** próximo/anterior item clicável da expandida (botões, linhas, capa...).
+- **Setas:** o item mais próximo naquela direção.
+- **Enter / Espaço:** ativa o item com o anel de foco. Na compacta, expande.
+- **Esc:** fecha.
+
+## Plugins
+
+Cada plugin é uma pasta com um `plugin.json` (manifesto) e um executável. A ilha inicia o executável e conversa com ele por **JSON, uma mensagem por linha, em stdin/stdout**. Se um plugin fechar sozinho, a ilha continua de pé e o reinicia com espera crescente; depois de várias falhas seguidas, ele fica parado com o motivo na página dele. Os plugins ficam num Job Object: fechando a ilha, eles fecham juntos.
+
+- **Embutidos:** os 5 abaixo, ao lado do `dynamic-island.exe`.
+- **Instalados:** `%APPDATA%\dynamic-island\plugins\<id>\`. Instale em Configurações › Plugins › "Instalar…" (escolha a pasta do plugin; ela é copiada) ou copie a pasta à mão. Um instalado com o mesmo id de um embutido o substitui.
+- **Configurações de cada plugin:** `%APPDATA%\dynamic-island\plugin-data\<id>.json`. A página de cada plugin nas configurações é gerada a partir do manifesto.
+- **Logs:** `%APPDATA%\dynamic-island\logs\<id>.log` (botão "Ver log" na página do plugin).
+
+### Plugins incluídos
+
+| Plugin | O que faz |
+|---|---|
+| **Mídia** (`media`) | Música/vídeo tocando (Spotify, navegadores, qualquer player dos controles de mídia do Windows): capa, título (opcional também na compacta, numa linha curta), progresso com tempo decorrido e total (arraste o marcador ou clique na barra para mudar a posição, quando o player permite), ⏮ ⏯ ⏭. Clicar na capa ou no título (ou "Ir para o player" na paleta) traz o player para a frente: a janela cujo título tem o da mídia, ou, no navegador, a **aba** da mídia (achada pelo nome via UI Automation, só na barra de abas); senão, a janela do app. |
+| **Recursos do sistema** (`sysmon`) | CPU, RAM, GPU, rede, disco e bateria em anéis que mudam de cor conforme enchem (verde → amarelo → vermelho). Você escolhe quais aparecem na ilha compacta sem música, com música e na expandida. Só mede com a ilha visível. |
+| **Scripts** (`scripts`) | Roda `.bat`, `.cmd`, `.ps1` e `.exe` pela paleta ou por botões na ilha expandida, cada um num console próprio escondido (ou visível, se você marcar), então `timeout`, `pause` e `choice` funcionam como num duplo clique. Mostra um indicador enquanto roda e avisa quando termina (ou falha, com o código de saída). Importa scripts do Raycast (lê os metadados `@raycast.*`). Scripts com "pedir confirmação" precisam de dois cliques na ilha: o primeiro vira "Rodar …?" por 3 s. |
+| **Claude Code** (`claude`) | A ilha aparece sozinha quando o Claude pede permissão, espera você ou termina uma tarefa (com o tempo da tarefa e o começo da resposta), com o ícone do Claude à direita. Clicar no aviso traz o terminal daquela sessão para a frente. A ilha expandida lista as sessões ativas (trabalhando / pedindo permissão / esperando) e quantos processos `claude` estão rodando. Instala os hooks com um clique, com backup do `settings.json`. |
+| **Favoritos** (`favorites`) | Pastas do Windows e do WSL (`\\wsl.localhost\Ubuntu\...` ou `/home/...`) para abrir no Explorer, VS Code, Zed, Cursor ou Windows Terminal. No WSL, editores e terminal abrem **dentro** da distribuição (VS Code Remote, `zed --wsl`, `wsl.exe --cd`). **Links**, como os favoritos do navegador: o título e o ícone vêm do próprio site (WinHTTP, sem serviço de terceiros; ícones em `cache\favicons`), o título pode ser editado, e os fixados viram uma barra de atalhos na ilha expandida. "Favoritos: adicionar link copiado" na paleta salva o endereço da área de transferência. |
+
+### Integração com o Claude Code
+
+Os hooks ficam em `~/.claude/settings.json` e chamam `dynamic-island.exe --send claude`, que repassa o JSON do evento ao plugin pela instância que está rodando (~100 ms por chamada; sem a ilha aberta, sai na hora sem fazer nada). Eventos usados: `SessionStart`, `UserPromptSubmit`, `Notification`, `PostToolUse`, `Stop`, `SessionEnd`.
+
+"Instalar" (Configurações › Plugins › Claude Code) faz um backup `settings.json.island-backup-AAAAMMDD-HHMMSS`, acrescenta só as entradas da ilha e preserva todo o resto (outros hooks, ordem das chaves). "Remover" tira só as entradas da ilha. Os hooks apontam para o executável que fez a instalação: se mudar a ilha de pasta, instale de novo.
+
+### Como criar um plugin
+
+1. Crie um crate binário que dependa de `island-sdk` (`crates/island-sdk`). Use os plugins em `plugins/` como exemplo; o de favoritos é o mais simples.
+2. Escreva o `plugin.json`:
+
+```json
+{
+  "id": "meu-plugin",
+  "name": "Meu plugin",
+  "description": "O que ele faz.",
+  "version": "1.0.0",
+  "main": "meu-plugin.exe",
+  "icon": "E734",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "ligado", "title": "Mostrar algo", "type": "toggle", "default": true },
+    { "key": "itens", "title": "Itens", "type": "list", "add_label": "Adicionar", "item_title": "name",
+      "fields": [ { "key": "name", "title": "Nome", "type": "text" },
+                  { "key": "path", "title": "Pasta", "type": "path", "folder": true } ] }
+  ]
+}
+```
+
+Tipos de configuração: `toggle`, `slider` (`min`, `max`, `step`, `unit`), `choice` (`options`), `multi` (`options`; vira chips), `text` (`placeholder`), `path` (`folder`, `filter` "Nome|*.a;*.b"), `list` (`fields`, `item_title`, `item_subtitle`, `add_label`, `add_pick`) e `button` (`label`, `pick: "folder" | "file"`; manda uma `Action` ao plugin).
+
+3. No código:
+
+```rust
+use island_sdk::{run, ui::*, Command, Event, HostMsg, TextStyle, View};
+
+fn main() {
+    run::<()>(|ctx, rx, _tx| {
+        for event in rx {
+            match event {
+                Event::Host(HostMsg::Init { settings, .. } | HostMsg::Settings { settings }) => {
+                    ctx.view(View {
+                        expanded: Some(row(vec![text("Olá da ilha", TextStyle::Body)])),
+                        priority: 10,
+                        ..Default::default()
+                    });
+                    ctx.commands(vec![Command::new("ola", "Dizer olá").icon("E8BD")]);
+                }
+                Event::Host(HostMsg::Action { id, .. }) if id == "ola" => { /* ... */ }
+                Event::Host(HostMsg::Shutdown) => break,
+                _ => {}
+            }
+        }
+    });
+}
+```
+
+**Da ilha para o plugin:** `Init` (configurações, id, pasta de dados), `Settings` (mudaram), `Island` (escondida/compacta/expandida), `Action` (botão, comando da paleta, botão das configurações), `Primary` (clique na ilha compacta), `External` (dados de `--send`), `Shutdown`.
+
+**Do plugin para a ilha:** `View` (conteúdo da ilha compacta, seção da expandida, prioridade, "quero ficar visível"), `Commands` (itens da paleta), `Alert` / `Dismiss` (avisos que fazem a ilha descer), `SetSettings` (salvar configurações), `Status` (linha na página do plugin), `Log`.
+
+`icon` é o glifo usado na paleta; `logo` (opcional) é um SVG na pasta do plugin, mostrado nas configurações (lista de plugins e cabeçalho da página dele).
+
+**Interface:** o plugin descreve nós (`row`, `column`, `text`, `icon` (glifo Segoe Fluent), `image` / `image_on` (com fundo), `svg`, `ring`, `progress` (com `seekable` + uma ação, vira arrastável e manda a fração 0..1 em `value`), `equalizer`, `button`, `text_button`, `spinner`, `burst` (logo em raios; animado = pontas pulsando em onda), `dot`) e a ilha os desenha, com animações de entrada, saída e mudança. Itens com ação entram na navegação por teclado da expandida.
+
+Para distribuir: uma pasta com `plugin.json` + o executável. Qualquer linguagem que leia e escreva JSON em stdin/stdout serve.
+
+## Linha de comando (atalhos, scripts e hooks)
+
+Com a ilha rodando, uma segunda chamada do `dynamic-island.exe` manda o pedido para ela e sai:
+
+| Comando | Efeito |
+|---|---|
+| `--settings[=página]` | Abre as configurações (`geral`, `aparecer`, `atalho`, `posicao`, `aparencia`, `plugins`, `plugin:<id>`). |
+| `--palette[=texto]` | Abre a paleta (já com uma busca). |
+| `--expand` | Abre a ilha expandida. |
+| `--action=<plugin>:<id> [--value=texto-ou-json]` | Executa uma ação de um plugin (ex.: `--action=scripts:import --value=C:\pasta`). |
+| `--send <plugin>` | Lê um JSON do stdin e entrega ao plugin (usado pelos hooks do Claude). |
+
+## Configurações
+
+"Configurações…" no menu ou `--settings`. Tudo vale na hora. O arquivo fica em `%APPDATA%\dynamic-island\config.toml` e pode ser editado à mão.
 
 | Página | Opções |
 |---|---|
 | Geral | Iniciar com o Windows, esconder em tela cheia, abrir a pasta do arquivo, restaurar padrões |
-| Aparecer | Aparecer ao encostar no topo, atraso para aparecer, área de ativação (só a ilha / borda inteira / largura personalizada), atraso para esconder |
-| Comportamento | Expandir ao parar o mouse em cima (+ atraso), clique na ilha compacta (expandir / tocar-pausar), sempre visível, visível enquanto toca mídia |
-| Atalho | Gravar a combinação (avisa se outro programa já a usa), alternar ou só abrir, abrir expandida ou compacta, fechar sozinha após N s |
-| Posição | Monitor (principal / seguir o mouse / um específico), posição horizontal livre, centralizar. Com a página aberta, a ilha fica à vista e pode ser **arrastada** no topo da tela |
-| Aparência | Tamanho, opacidade, blur do fundo, velocidade das animações (suave / padrão / rápida / desligadas) |
+| Aparecer | Aparecer ao encostar no topo, atraso para aparecer, área de ativação, atraso para esconder |
+| Comportamento | Expandir ao parar o mouse em cima (+ atraso), clique na ilha compacta, sempre visível, visível enquanto toca mídia |
+| Atalho | Atalhos da ilha, da paleta e de fixar (gravar a combinação; avisa se outro programa já a usa), alternar ou só abrir, abrir expandida ou compacta, fechar sozinha |
+| Posição | Monitor, posição horizontal livre (a ilha pode ser **arrastada** com a página aberta), centralizar |
+| Aparência | Tamanho (escala tudo), largura máxima da compacta, largura da expandida, opacidade, blur do fundo, velocidade das animações |
+| Plugins | Ligar/desligar, configurar, reiniciar, ver log, remover e instalar plugins |
 
-### Player de teste
+## Variáveis de ambiente (testes/diagnóstico)
 
-Para testar sem Spotify/navegador, há um player falso. Ele toca qualquer áudio (pode ser um WAV silencioso) e publica título, artista e capa:
+| Variável | Efeito |
+|---|---|
+| `ISLAND_INSTANCE=nome` | Roda uma instância separada (outra janela, outro canal da linha de comando). |
+| `ISLAND_CONFIG=C:\caminho\teste.toml` | Usa outro arquivo de configurações. Plugins, dados e logs ficam na pasta dele (testes isolados). |
+| `ISLAND_TEST_NOACTIVATE=1` | Paleta e configurações abrem sem roubar o foco (testes automatizados). |
+| `ISLAND_SETTINGS_AT=x,y` | Abre as configurações nessa posição. |
+| `ISLAND_D3D=hardware` | Desenha com a GPU (o padrão, WARP, gasta ~50 MB a menos). |
+
+## Player de teste
 
 ```powershell
 cargo run --release --example fake_player -- C:\caminho\audio.wav C:\caminho\capa.png "Título" "Artista" 120
 ```
 
-### Variáveis de ambiente (ajuste/diagnóstico)
-
-| Variável | Efeito |
-|---|---|
-| `ISLAND_CONFIG=C:\caminho\teste.toml` | Usa outro arquivo de configurações (testes). |
-| `ISLAND_SETTINGS_AT=x,y` | Abre a janela de configurações nessa posição (capturas de teste fora da tela). |
-| `ISLAND_TEST_NOACTIVATE=1` | Abre as configurações sem ativar a janela (testes automatizados não roubam o foco). |
-| `ISLAND_D3D=hardware` | Usa a GPU para desenhar as superfícies. O padrão é WARP (CPU): com a GPU, o driver carrega uns 50 MB a mais no processo. As animações rodam no DWM em qualquer caso. |
-
 ## Estrutura
 
 ```
-src/main.rs            bootstrap: DPI, RoInitialize, DispatcherQueue
-src/config.rs          preferências: estrutura, limites e o arquivo config.toml (leitura tolerante, escrita atômica)
-src/settings.rs        janela de configurações (Mica + controles próprios em Direct2D, gravador de atalho)
-src/window.rs          HWND, estados escondida/compacta/expandida, região clicável, atalho, tela cheia
-src/compositor.rs      DesktopWindowTarget + helpers de animação (molas, tweens)
-src/render.rs          D3D11 (WARP) → D2D → CompositionGraphicsDevice; texto e imagens
-src/island.rs          o notch: corpo + orelhas, material, molas, estados escondido/compacto/expandido
-src/tray.rs            ícone na bandeja, menu e "Iniciar com o Windows" (HKCU\...\Run)
-src/widgets/mod.rs     trait Widget (extensões da ilha)
-src/widgets/media.rs   widget de mídia (GlobalSystemMediaTransportControls)
-examples/fake_player.rs  player de teste
+src/main.rs         bootstrap: DPI, COM/WinRT, DispatcherQueue, instância única
+src/window.rs       HWND da ilha, estados, região clicável, atalhos, tela cheia, avisos, roteamento de ações
+src/island.rs       o notch: corpo + orelhas, material, molas
+src/scene.rs        desenha os nós de UI dos plugins (layout, animações, cliques)
+src/plugins.rs      host de plugins: descoberta, processos, Job Object, protocolo, reinício, instalação
+src/palette.rs      paleta de comandos (busca, apps, Configurações do Windows, calculadora)
+src/settings.rs     janela de configurações (núcleo + páginas geradas dos manifestos)
+src/ipc.rs          linha de comando para a instância que está rodando
+src/config.rs       config.toml
+src/tray.rs         ícone na bandeja
+src/compositor.rs   molas e helpers do compositor
+src/render.rs       D3D11 → D2D → superfícies de composição; texto e imagens
+src/textedit.rs     caixa de texto (paleta e configurações)
+crates/island-sdk/  SDK dos plugins (protocolo, nós de UI, loop de eventos)
+plugins/*/          plugins embutidos (media, sysmon, scripts, claude, favorites)
+examples/           player de teste
 ```
-
-### Como criar um widget novo
-
-Implemente a trait `Widget` (`src/widgets/mod.rs`) e adicione o widget ao vetor em `window::run`:
-- `mount` cria os visuals.
-- `layout` posiciona o conteúdo nos estados compacto/expandido.
-- `click` trata os cliques.
-- `update` é chamado quando uma thread sua posta `WM_WIDGET`.
-- `compact_width` diz quanto espaço o widget precisa na pílula compacta.

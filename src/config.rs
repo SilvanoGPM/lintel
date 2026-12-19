@@ -37,6 +37,13 @@ const NAMED_KEYS: &[(VIRTUAL_KEY, &str)] = &[
 ];
 
 impl Hotkey {
+    /// A tecla Win apertada e solta sozinha (sem `RegisterHotKey`: ver `winkey`).
+    pub const WIN_TAP: Hotkey = Hotkey { modifiers: MOD_WIN, key: VK_LWIN };
+
+    pub fn is_win_tap(&self) -> bool {
+        *self == Self::WIN_TAP
+    }
+
     /// Lê textos como `"Win+Backspace"`, `"Ctrl+Alt+I"`, `"Win+F12"` ou `"Ctrl+0x2D"`
     /// (sem diferenciar maiúsculas). É o inverso de `Display`.
     pub fn parse(text: &str) -> Option<Self> {
@@ -54,7 +61,12 @@ impl Hotkey {
                 _ => key = Some(parse_key(part)?),
             }
         }
-        Some(Self { modifiers, key: key? })
+        match key {
+            Some(key) => Some(Self { modifiers, key }),
+            // "Win" sozinha.
+            None if modifiers == MOD_WIN => Some(Self::WIN_TAP),
+            None => None,
+        }
     }
 
     /// Partes para exibir como "teclas" separadas (ex.: ["Win", "Backspace"]).
@@ -66,6 +78,9 @@ impl Hotkey {
 /// Texto legível e persistível, como `"Win+Backspace"`.
 impl std::fmt::Display for Hotkey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.is_win_tap() {
+            return f.write_str("Win");
+        }
         for (flag, name) in [(MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Shift"), (MOD_WIN, "Win")] {
             if self.modifiers.0 & flag.0 != 0 {
                 write!(f, "{name}+")?;
@@ -183,6 +198,14 @@ pub struct Config {
     pub hotkey_opens: OpenTarget,
     /// Aberta pelo atalho e não tocada: fecha sozinha depois disso. 0 = nunca.
     pub hotkey_auto_close_s: u32,
+    /// Abre a paleta de comandos. `None` = sem atalho.
+    pub palette_hotkey: Option<Hotkey>,
+    /// Fixa ou solta a ilha (alterna `always_visible`). `None` = sem atalho.
+    pub pin_hotkey: Option<Hotkey>,
+
+    // --- Plugins
+    /// Plugins desligados (por id). Os demais encontrados rodam.
+    pub plugins_disabled: Vec<String>,
 
     // --- Mouse
     /// Encostar o mouse no topo da tela faz a ilha aparecer.
@@ -215,6 +238,11 @@ pub struct Config {
     // --- Aparência
     /// Escala da ilha (multiplica a escala de DPI).
     pub size: f32,
+    /// Largura máxima da ilha compacta (DIPs, antes da escala). Passando disso, o espaço do
+    /// meio encolhe e, se ainda não couber, os itens de menor prioridade saem.
+    pub compact_max_width: u32,
+    /// Largura da ilha expandida (DIPs, antes da escala).
+    pub expanded_width: u32,
     /// Opacidade do preto.
     pub opacity: f32,
     /// Blur do que está atrás da ilha.
@@ -226,6 +254,9 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             toggle_hotkey: Some(Hotkey { modifiers: MOD_WIN, key: VK_BACK }),
+            palette_hotkey: Some(Hotkey { modifiers: MOD_WIN | MOD_SHIFT, key: VK_F12 }),
+            pin_hotkey: None,
+            plugins_disabled: Vec::new(),
             hotkey_action: HotkeyAction::Toggle,
             hotkey_opens: OpenTarget::Expanded,
             hotkey_auto_close_s: 5,
@@ -243,6 +274,8 @@ impl Default for Config {
             monitor: MonitorChoice::Primary,
             position: 0.5,
             size: 1.0,
+            compact_max_width: 760,
+            expanded_width: 520,
             opacity: 1.0,
             blur: false,
             animation: AnimationSpeed::Normal,
@@ -257,6 +290,8 @@ pub const EXPAND_DELAY_MAX: u32 = 2000;
 pub const AUTO_CLOSE_MAX: u32 = 60;
 pub const TRIGGER_WIDTH_RANGE: (u32, u32) = (120, 3840);
 pub const SIZE_RANGE: (f32, f32) = (0.8, 1.4);
+pub const COMPACT_MAX_RANGE: (u32, u32) = (248, 1400);
+pub const EXPANDED_WIDTH_RANGE: (u32, u32) = (380, 900);
 pub const OPACITY_RANGE: (f32, f32) = (0.4, 1.0);
 
 impl Config {
@@ -267,6 +302,18 @@ impl Config {
         }
         let appdata = std::env::var_os("APPDATA")?;
         Some(PathBuf::from(appdata).join("dynamic-island").join("config.toml"))
+    }
+
+    /// Pasta de dados (plugins instalados, configurações dos plugins, logs): a mesma do
+    /// arquivo de configurações.
+    pub fn data_dir() -> PathBuf {
+        Self::path()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| std::env::temp_dir().join("dynamic-island"))
+    }
+
+    pub fn plugin_enabled(&self, id: &str) -> bool {
+        !self.plugins_disabled.iter().any(|p| p == id)
     }
 
     /// Lê o arquivo (ou usa os padrões, se ele não existir).
@@ -288,6 +335,22 @@ impl Config {
             "hotkey" => {
                 if let Value::Str(s) = value {
                     self.toggle_hotkey = if s.is_empty() { None } else { Hotkey::parse(s).or(d.toggle_hotkey) };
+                }
+            }
+            "palette_hotkey" => {
+                if let Value::Str(s) = value {
+                    self.palette_hotkey = if s.is_empty() { None } else { Hotkey::parse(s).or(d.palette_hotkey) };
+                }
+            }
+            "pin_hotkey" => {
+                if let Value::Str(s) = value {
+                    self.pin_hotkey = if s.is_empty() { None } else { Hotkey::parse(s).or(d.pin_hotkey) };
+                }
+            }
+            "plugins_disabled" => {
+                if let Value::Str(s) = value {
+                    self.plugins_disabled =
+                        s.split(',').map(str::trim).filter(|p| !p.is_empty()).map(String::from).collect();
                 }
             }
             "hotkey_action" => self.hotkey_action = value.choice().unwrap_or(d.hotkey_action),
@@ -315,6 +378,8 @@ impl Config {
             }
             "position" => self.position = value.float().unwrap_or(d.position),
             "size" => self.size = value.float().unwrap_or(d.size),
+            "compact_max_width" => self.compact_max_width = value.uint().unwrap_or(d.compact_max_width),
+            "expanded_width" => self.expanded_width = value.uint().unwrap_or(d.expanded_width),
             "opacity" => self.opacity = value.float().unwrap_or(d.opacity),
             "blur" => self.blur = value.bool().unwrap_or(d.blur),
             "animation" => self.animation = value.choice().unwrap_or(d.animation),
@@ -332,6 +397,8 @@ impl Config {
         let fin = |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
         self.position = fin(self.position, 0.0, 1.0, 0.5);
         self.size = fin(self.size, SIZE_RANGE.0, SIZE_RANGE.1, 1.0);
+        self.compact_max_width = self.compact_max_width.clamp(COMPACT_MAX_RANGE.0, COMPACT_MAX_RANGE.1);
+        self.expanded_width = self.expanded_width.clamp(EXPANDED_WIDTH_RANGE.0, EXPANDED_WIDTH_RANGE.1);
         self.opacity = fin(self.opacity, OPACITY_RANGE.0, OPACITY_RANGE.1, 1.0);
     }
 
@@ -352,6 +419,17 @@ impl Config {
             format!("hotkey_action = {}  # toggle | open", q(self.hotkey_action.key())),
             format!("hotkey_opens = {}  # expanded | compact", q(self.hotkey_opens.key())),
             format!("hotkey_auto_close_s = {}  # 0 = nunca", self.hotkey_auto_close_s),
+            format!(
+                "palette_hotkey = {}  # paleta de comandos",
+                q(&self.palette_hotkey.map(|h| h.to_string()).unwrap_or_default())
+            ),
+            format!(
+                "pin_hotkey = {}  # fixar/soltar a ilha (sempre visível)",
+                q(&self.pin_hotkey.map(|h| h.to_string()).unwrap_or_default())
+            ),
+            String::new(),
+            "# Plugins desligados, separados por vírgula (ex.: \"sysmon,favorites\").".to_string(),
+            format!("plugins_disabled = {}", q(&self.plugins_disabled.join(","))),
             String::new(),
             format!("reveal_on_hover = {}", self.reveal_on_hover),
             format!("reveal_delay_ms = {}", self.reveal_delay_ms),
@@ -370,6 +448,8 @@ impl Config {
             format!("position = {:.4}  # 0 = esquerda, 1 = direita", self.position),
             String::new(),
             format!("size = {:.2}", self.size),
+            format!("compact_max_width = {}  # largura máxima da ilha compacta (px, antes da escala)", self.compact_max_width),
+            format!("expanded_width = {}  # largura da ilha expandida (px, antes da escala)", self.expanded_width),
             format!("opacity = {:.2}", self.opacity),
             format!("blur = {}", self.blur),
             format!("animation = {}  # smooth | normal | fast | off", q(self.animation.key())),
@@ -489,9 +569,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn win_sozinha() {
+        let h = Hotkey::parse("Win").unwrap();
+        assert!(h.is_win_tap());
+        assert_eq!(h.to_string(), "Win");
+        assert_eq!(Hotkey::parse(&h.to_string()), Some(h));
+        assert_eq!(h.parts(), vec!["Win".to_string()]);
+        assert!(Hotkey::parse("Ctrl").is_none());
+        assert!(!Hotkey::parse("Win+F12").unwrap().is_win_tap());
+        let mut c = Config::default();
+        c.set_key("palette_hotkey", &Value::Str("Win".into()));
+        assert_eq!(c.palette_hotkey, Some(Hotkey::WIN_TAP));
+    }
+
+    #[test]
     fn ida_e_volta() {
         let mut c = Config::default();
         c.toggle_hotkey = Hotkey::parse("Ctrl+Alt+PageDown");
+        c.pin_hotkey = Hotkey::parse("Ctrl+Alt+P");
         c.monitor = MonitorChoice::Device(r"\\.\DISPLAY2".into());
         c.position = 0.1234;
         c.trigger_zone = TriggerZone::Custom;
@@ -524,7 +619,7 @@ mod tests {
         }
         assert_eq!(c.toggle_hotkey, None);
         assert!(Hotkey::parse("Win+").is_none());
-        assert!(Hotkey::parse("Win").is_none());
+        assert!(Hotkey::parse("Shift").is_none()); // "Win" sozinha agora vale (ver win_sozinha)
         assert_eq!(Hotkey::parse("ctrl+0x2d").unwrap().to_string(), "Ctrl+Insert");
         assert_eq!(Hotkey::parse("Win+Backspace").unwrap().to_string(), "Win+Backspace");
     }

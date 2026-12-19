@@ -9,6 +9,7 @@
 //! logo em seguida). Nas páginas de posição e aparência a ilha fica visível e pode ser
 //! arrastada no topo da tela. Ao fechar, a janela é destruída e a memória volta.
 
+use crate::config::{COMPACT_MAX_RANGE, EXPANDED_WIDTH_RANGE};
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 
@@ -38,7 +39,7 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetD
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::compositor::{animation_factor, create_window_target};
 use crate::config::{
@@ -46,9 +47,12 @@ use crate::config::{
     TriggerZone, AUTO_CLOSE_MAX, EXPAND_DELAY_MAX, HIDE_DELAY_MAX, OPACITY_RANGE,
     REVEAL_DELAY_MAX, SIZE_RANGE,
 };
+use crate::plugins::RunState;
 use crate::render::{rect, rgba, Graphics};
+use crate::textedit::{Key, TextEdit};
 use crate::tray;
 use crate::window::{self, MonitorDesc};
+use island_sdk::{json, Map, SettingDef, SettingKind, Value};
 
 // --- Medidas (DIPs) -------------------------------------------------------------------------
 
@@ -64,6 +68,20 @@ const ROWS_Y: f32 = 112.0;
 const ROW_H: f32 = 70.0;
 const ROW_GAP: f32 = 6.0;
 const ROW_PAD: f32 = 20.0;
+/// Onde começa a descrição na linha e a folga embaixo dela.
+const ROW_DESC_Y: f32 = 35.0;
+const ROW_BOTTOM_PAD: f32 = 14.0;
+/// Até 3 linhas de descrição.
+const DESC_MAX_H: f32 = 50.0;
+/// Botão só com ícone (ex.: a engrenagem dos plugins).
+const ICON_BUTTON_W: f32 = 36.0;
+/// Ícone + espaço antes do texto num botão.
+const BUTTON_ICON: f32 = 20.0;
+/// Logo dos plugins na lista e espaço do ícone das opções.
+const ROW_LOGO: f32 = 34.0;
+const ROW_ICON_W: f32 = 30.0;
+const L_CHANGE: &str = "\u{E70F} Alterar";
+const L_REMOVE: &str = "\u{E74D} Remover";
 const CONTROL_H: f32 = 32.0;
 const SLIDER_W: f32 = 210.0;
 /// Largura do rótulo de valor à esquerda dos sliders.
@@ -72,6 +90,8 @@ const TOGGLE_W: f32 = 40.0;
 const TOGGLE_H: f32 = 20.0;
 
 const WM_SETTINGS_REFRESH: u32 = WM_APP + 20;
+/// Abre o seletor de arquivo/pasta pendente (fora do empréstimo do estado).
+const WM_SETTINGS_PICK: u32 = WM_APP + 22;
 /// O gancho de teclado gravou uma combinação: wParam = modificadores, lParam = tecla.
 const WM_RECORDED: u32 = WM_APP + 21;
 
@@ -92,20 +112,29 @@ enum Page {
     Shortcut,
     Position,
     Appearance,
+    Plugins,
+    /// Configurações de um plugin (índice no host).
+    Plugin(u16),
+    /// Um item de uma lista de um plugin: (plugin, configuração, item).
+    PluginItem(u16, u16, u16),
 }
 
 impl Page {
-    const ALL: [Page; 6] = [
+    const ALL: [Page; 7] = [
         Page::General,
         Page::Reveal,
         Page::Behavior,
         Page::Shortcut,
         Page::Position,
         Page::Appearance,
+        Page::Plugins,
     ];
 
     fn index(self) -> usize {
-        Self::ALL.iter().position(|p| *p == self).unwrap_or(0)
+        match self {
+            Page::Plugin(_) | Page::PluginItem(..) => Self::ALL.len() - 1,
+            page => Self::ALL.iter().position(|p| *p == page).unwrap_or(0),
+        }
     }
 
     fn nav(self) -> &'static str {
@@ -116,6 +145,7 @@ impl Page {
             Page::Shortcut => "Atalho",
             Page::Position => "Posição",
             Page::Appearance => "Aparência",
+            Page::Plugins | Page::Plugin(_) | Page::PluginItem(..) => "Plugins",
         }
     }
 
@@ -127,6 +157,7 @@ impl Page {
             Page::Shortcut => "Atalho de teclado",
             Page::Position => "Posição",
             Page::Appearance => "Aparência",
+            Page::Plugins | Page::Plugin(_) | Page::PluginItem(..) => "Plugins",
         }
     }
 
@@ -138,6 +169,7 @@ impl Page {
             Page::Shortcut => "\u{E765}",   // KeyboardClassic
             Page::Position => "\u{E7F4}",   // TVMonitor
             Page::Appearance => "\u{E790}", // Color
+            Page::Plugins | Page::Plugin(_) | Page::PluginItem(..) => "\u{EA86}", // Puzzle
         }
     }
 
@@ -145,6 +177,7 @@ impl Page {
         match self {
             Page::Position => Some("Com esta página aberta, a ilha fica à vista: arraste-a no topo da tela."),
             Page::Appearance => Some("A ilha fica à vista enquanto você ajusta."),
+            Page::Plugins => Some("Cada plugin é um programa à parte: só os ligados rodam e gastam memória."),
             _ => None,
         }
     }
@@ -156,10 +189,22 @@ impl Page {
 
     fn from_name(name: &str) -> Option<Page> {
         let name = name.to_ascii_lowercase();
-        Self::ALL.iter().copied().find(|p| {
-            let nav = p.nav().to_lowercase().replace('ç', "c").replace('ã', "a").replace('ê', "e");
-            nav == name
-        })
+        if let Some(rest) = name.strip_prefix("plugin:") {
+            // `plugin:<id>` ou `plugin:<id>:<lista>:<item>` (item de uma lista).
+            let mut parts = rest.split(':');
+            let id = parts.next()?;
+            let (pi, si) = window::with_host(|h| {
+                let pi = h.slots.iter().position(|s| s.id() == id)?;
+                let si = parts.next().and_then(|key| h.slots[pi].manifest.settings.iter().position(|d| d.key == key));
+                Some((pi, si))
+            })
+            .flatten()?;
+            return match (si, parts.next().and_then(|i| i.parse::<u16>().ok())) {
+                (Some(si), Some(ii)) => Some(Page::PluginItem(pi as u16, si as u16, ii)),
+                _ => Some(Page::Plugin(pi as u16)),
+            };
+        }
+        Self::ALL.iter().copied().find(|p| page_key(*p) == name)
     }
 }
 
@@ -187,9 +232,119 @@ enum Field {
     Position,
     Center,
     Size,
+    CompactMaxWidth,
+    ExpandedWidth,
     Opacity,
     Blur,
     Animation,
+    PaletteHotkey,
+    PinHotkey,
+    // Plugins.
+    InstallPlugin,
+    OpenPluginsFolder,
+    RestartPlugins,
+    PluginToggle(u16),
+    PluginOpen(u16),
+    PluginRemove(u16),
+    PluginRestart(u16),
+    PluginLog(u16),
+    /// Configuração `i` do plugin da página.
+    Setting(u16),
+    /// Campo `i` do item da página.
+    ItemField(u16),
+    ItemOpen(u16, u16),
+    ItemUp(u16, u16),
+    ItemRemove(u16, u16),
+    ListAdd(u16),
+}
+
+impl Field {
+    /// Ícone (Segoe Fluent Icons) mostrado à esquerda da linha, para as opções da ilha.
+    fn glyph(self) -> Option<&'static str> {
+        Some(match self {
+            Field::Autostart => "\u{E7E8}",
+            Field::HideFullscreen => "\u{E740}",
+            Field::OpenFolder | Field::OpenPluginsFolder => "\u{E838}",
+            Field::Reset => "\u{E777}",
+            Field::RevealOnHover => "\u{E962}",
+            Field::RevealDelay | Field::AutoClose => "\u{E916}",
+            Field::TriggerZone => "\u{E9A6}",
+            Field::TriggerWidth => "\u{E799}",
+            Field::HideDelay => "\u{E823}",
+            Field::ExpandOnHover => "\u{E1D9}",
+            Field::ExpandDelay => "\u{E81C}",
+            Field::CompactClick => "\u{E7C9}",
+            Field::AlwaysVisible | Field::PinHotkey => "\u{E718}",
+            Field::VisibleWhilePlaying => "\u{E8D6}",
+            Field::Hotkey => "\u{E765}",
+            Field::HotkeyAction => "\u{E8AB}",
+            Field::HotkeyOpens => "\u{E8A7}",
+            Field::Monitor => "\u{E7F4}",
+            Field::Position => "\u{E759}",
+            Field::Center => "\u{E8E3}",
+            Field::Size => "\u{E8A3}",
+            Field::CompactMaxWidth => "\u{E73F}",
+            Field::ExpandedWidth => "\u{E740}",
+            Field::Opacity => "\u{E706}",
+            Field::Blur => "\u{E81E}",
+            Field::Animation => "\u{E945}",
+            Field::PaletteHotkey => "\u{E721}",
+            Field::InstallPlugin => "\u{E896}",
+            Field::RestartPlugins => "\u{E72C}",
+            _ => return None,
+        })
+    }
+
+    /// Chave única (animações).
+    fn key(self) -> u64 {
+        let pair = |a: u16, b: u16| (a as u64) << 16 | b as u64;
+        match self {
+            Field::PluginToggle(i) => 1 << 32 | i as u64,
+            Field::PluginOpen(i) => 2 << 32 | i as u64,
+            Field::PluginRemove(i) => 3 << 32 | i as u64,
+            Field::PluginRestart(i) => 4 << 32 | i as u64,
+            Field::PluginLog(i) => 5 << 32 | i as u64,
+            Field::Setting(i) => 6 << 32 | i as u64,
+            Field::ItemField(i) => 7 << 32 | i as u64,
+            Field::ItemOpen(a, b) => 8 << 32 | pair(a, b),
+            Field::ItemUp(a, b) => 9 << 32 | pair(a, b),
+            Field::ItemRemove(a, b) => 10 << 32 | pair(a, b),
+            Field::ListAdd(i) => 11 << 32 | i as u64,
+            // Os demais: a posição na lista (estável o bastante para animações).
+            other => {
+                let simple = [
+                    Field::Autostart, Field::HideFullscreen, Field::OpenFolder, Field::Reset,
+                    Field::RevealOnHover, Field::RevealDelay, Field::TriggerZone, Field::TriggerWidth,
+                    Field::HideDelay, Field::ExpandOnHover, Field::ExpandDelay, Field::CompactClick,
+                    Field::AlwaysVisible, Field::VisibleWhilePlaying, Field::Hotkey, Field::HotkeyAction,
+                    Field::HotkeyOpens, Field::AutoClose, Field::Monitor, Field::Position, Field::Center,
+                    Field::Size, Field::Opacity, Field::Blur, Field::Animation, Field::PaletteHotkey,
+                    Field::InstallPlugin, Field::OpenPluginsFolder, Field::RestartPlugins,
+                    Field::CompactMaxWidth, Field::ExpandedWidth, Field::PinHotkey,
+                ];
+                simple.iter().position(|f| *f == other).unwrap_or(999) as u64 + 1
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HotkeyKind {
+    Toggle,
+    Palette,
+    Pin,
+}
+
+/// Seletor de arquivo/pasta pendente (abre fora do empréstimo do estado: é modal).
+#[derive(Clone, Debug)]
+enum Pick {
+    Install,
+    /// Escreve o caminho no campo.
+    Path { field: Field, folder: bool, filter: Option<String> },
+    /// Botão de plugin com seletor: manda o caminho como valor da ação.
+    Action { plugin: String, key: String, folder: bool },
+    /// "Adicionar" numa lista: cria o item com o caminho escolhido.
+    ListAdd { plugin: u16, setting: u16, key: String, folder: bool, filter: Option<String> },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -202,16 +357,27 @@ struct SliderSpec {
 
 enum Control {
     Toggle(bool),
-    Slider(SliderSpec),
-    Segments(Vec<&'static str>, usize),
+    /// Especificação e o texto do valor.
+    Slider(SliderSpec, String),
+    Segments(Vec<String>, usize),
     Cycle(String),
-    Button(&'static str),
-    Hotkey,
+    Button(String),
+    /// Vários botões (da direita para a esquerda na ordem inversa).
+    Buttons(Vec<(String, Field)>),
+    /// Chave liga/desliga + botões à esquerda dela.
+    ToggleButtons(bool, Vec<(String, Field)>),
+    /// Seleção múltipla.
+    Chips(Vec<(String, bool)>),
+    /// Campo de texto (com botão "Procurar…" para caminhos).
+    Text { value: String, placeholder: String, browse: bool },
+    Hotkey(HotkeyKind),
+    /// Só texto (cabeçalho de lista).
+    None,
 }
 
 struct Row {
     field: Field,
-    title: &'static str,
+    title: String,
     desc: String,
     /// Descrição em destaque de erro (ex.: atalho em uso).
     warn: bool,
@@ -228,8 +394,12 @@ enum Hit {
     Segment(Field, usize),
     Cycle(Field, i32),
     Button(Field),
-    HotkeyChange,
-    HotkeyClear,
+    HotkeyChange(HotkeyKind),
+    HotkeyClear(HotkeyKind),
+    Chip(Field, usize),
+    Text(Field),
+    Browse(Field),
+    Back,
 }
 
 struct Fonts {
@@ -238,6 +408,9 @@ struct Fonts {
     nav: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     small_icon: IDWriteTextFormat,
+    title_icon: IDWriteTextFormat,
+    row_icon: IDWriteTextFormat,
+    button_icon: IDWriteTextFormat,
     title: IDWriteTextFormat,
     hint: IDWriteTextFormat,
     row_title: IDWriteTextFormat,
@@ -245,6 +418,7 @@ struct Fonts {
     control: IDWriteTextFormat,
     value: IDWriteTextFormat,
     key: IDWriteTextFormat,
+    field: IDWriteTextFormat,
 }
 
 impl Fonts {
@@ -261,6 +435,9 @@ impl Fonts {
             nav: g.text_format(text, 14.0, n, lead)?,
             icon: g.text_format(icons, 16.0, n, center)?,
             small_icon: g.text_format(icons, 12.0, n, center)?,
+            title_icon: g.text_format(icons, 24.0, n, center)?,
+            row_icon: g.text_format(icons, 16.0, n, center)?,
+            button_icon: g.text_format(icons, 13.0, n, center)?,
             title: g.text_format(display, 28.0, sb, lead)?,
             hint: g.text_format(text, 13.0, n, lead)?,
             row_title: g.text_format(text, 14.0, n, lead)?,
@@ -276,6 +453,14 @@ impl Fonts {
             control: g.text_format(text, 13.0, n, center)?,
             value: g.text_format(text, 13.0, n, trail)?,
             key: g.text_format(text, 13.0, sb, center)?,
+            field: {
+                let f = g.text_format(text, 13.0, n, lead)?;
+                unsafe {
+                    f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                }
+                f
+            },
         })
     }
 }
@@ -304,16 +489,27 @@ struct Settings {
     /// Geometria dos sliders desenhados: (campo, x da trilha, largura, especificação).
     sliders: Vec<(Field, f32, f32, SliderSpec)>,
     /// Valores animados (chave → valor atual).
-    anims: Vec<(u32, f32)>,
+    anims: Vec<(u64, f32)>,
     last_frame: Instant,
     animating: bool,
     tracking_mouse: bool,
     recording: bool,
-    hotkey_error: Option<String>,
+    rec_kind: HotkeyKind,
+    hotkey_error: Option<(HotkeyKind, String)>,
     monitors: Vec<MonitorDesc>,
     autostart: bool,
     /// "Restaurar padrões" pede um segundo clique para confirmar.
     confirm_reset: bool,
+    /// "Remover" (plugin ou item de lista) pede um segundo clique.
+    confirm_remove: Option<Field>,
+    /// Rolagem do conteúdo (alvo; o desenho anima até ele).
+    scroll: f32,
+    max_scroll: f32,
+    /// Campo de texto sendo editado.
+    editing: Option<(Field, TextEdit)>,
+    pick: Option<Pick>,
+    /// Aviso no topo da página (texto, erro?).
+    notice: Option<(String, bool)>,
 }
 
 thread_local! {
@@ -324,6 +520,8 @@ thread_local! {
     static HOOK: Cell<Option<HHOOK>> = const { Cell::new(None) };
     static REC_MODS: Cell<u32> = const { Cell::new(0) };
     static REC_DONE: Cell<bool> = const { Cell::new(false) };
+    /// A Win foi apertada sem nada antes e nada mais desceu desde então.
+    static REC_WIN_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn with_settings<R>(f: impl FnOnce(&mut Settings) -> R) -> Option<R> {
@@ -345,7 +543,9 @@ pub fn open_page(page: Option<&str>) {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(hwnd);
+            if std::env::var_os("ISLAND_TEST_NOACTIVATE").is_none() {
+                let _ = SetForegroundWindow(hwnd);
+            }
         }
         if let Some(page) = page {
             with_settings(|s| s.go_to(page));
@@ -355,6 +555,11 @@ pub fn open_page(page: Option<&str>) {
     if let Err(e) = create(page.unwrap_or(Page::General)) {
         eprintln!("não foi possível abrir as configurações: {e:?}");
     }
+}
+
+/// A janela de configurações está aberta?
+pub fn is_open() -> bool {
+    SETTINGS_HWND.with(|h| h.get().is_some())
 }
 
 pub fn close() {
@@ -374,14 +579,250 @@ pub fn refresh() {
     }
 }
 
+/// Entradas da paleta de comandos: (página, título, palavras-chave).
+pub fn search_entries() -> Vec<(String, String, Vec<String>)> {
+    Page::ALL
+        .iter()
+        .map(|p| {
+            let keywords = match p {
+                Page::General => &["iniciar com o windows", "autostart", "tela cheia", "fullscreen", "restaurar padrões", "pasta"][..],
+                Page::Reveal => &["aparecer", "mouse", "hover", "atraso", "delay", "área", "esconder", "topo"][..],
+                Page::Behavior => &["expandir", "clique", "sempre visível", "música", "tocando"][..],
+                Page::Shortcut => &["atalho", "tecla", "hotkey", "teclado", "paleta", "combinação"][..],
+                Page::Position => &["posição", "monitor", "tela", "centralizar", "esquerda", "direita"][..],
+                Page::Appearance => &["tamanho", "opacidade", "transparência", "blur", "vidro", "animação", "velocidade"][..],
+                _ => &["plugins", "extensões", "instalar", "remover", "desinstalar"][..],
+            };
+            (page_key(*p), p.title().to_string(), keywords.iter().map(|k| k.to_string()).collect())
+        })
+        .collect()
+}
+
+/// Abre a página de plugins e o seletor de pasta para instalar um.
+pub fn install_plugin_dialog() {
+    open_page(Some("plugins"));
+    with_settings(|s| s.request_pick(Pick::Install));
+}
+
+/// Nome da página para `--settings=` e a paleta (sem acentos).
+fn page_key(page: Page) -> String {
+    page.nav().to_lowercase().replace('ç', "c").replace('ã', "a").replace('ê', "e").replace('é', "e")
+}
+
+// --- Plugins (dados vindos do host) ---------------------------------------------------------
+
+#[derive(Clone)]
+struct PluginInfo {
+    id: String,
+    name: String,
+    description: String,
+    version: String,
+    bundled: bool,
+    enabled: bool,
+    state: RunState,
+    status: String,
+    defs: Vec<SettingDef>,
+    values: Map<String, Value>,
+}
+
+impl PluginInfo {
+    /// Linha de estado (texto, é aviso?).
+    fn state_line(&self) -> (String, bool) {
+        if !self.enabled {
+            return ("Desligado".into(), false);
+        }
+        match self.state {
+            RunState::Running if !self.status.is_empty() => (format!("Rodando · {}", self.status), false),
+            RunState::Running => ("Rodando".into(), false),
+            RunState::Stopped => ("Iniciando…".into(), false),
+            RunState::Failed => ("Parou de responder várias vezes. Veja o log e reinicie.".into(), true),
+            RunState::Missing => ("Executável não encontrado: compile ou reinstale o plugin.".into(), true),
+        }
+    }
+
+    fn list_item(&self, si: u16, ii: u16) -> Option<Value> {
+        let def = self.defs.get(si as usize)?;
+        self.values.get(&def.key)?.as_array()?.get(ii as usize).cloned()
+    }
+}
+
+/// Logo SVG do plugin `i` (na ordem da lista).
+fn plugin_logo(i: u16) -> Option<String> {
+    window::with_host(|h| h.slots.get(i as usize).and_then(|s| s.logo.clone())).flatten()
+}
+
+/// Glifo do plugin `i` (quando não tem logo).
+fn plugin_glyph(i: u16) -> String {
+    let icon = window::with_host(|h| h.slots.get(i as usize).map(|s| s.manifest.icon.clone())).flatten().unwrap_or_default();
+    match u32::from_str_radix(icon.trim(), 16).ok().and_then(char::from_u32) {
+        Some(c) if (4..=5).contains(&icon.trim().len()) => c.to_string(),
+        _ if !icon.trim().is_empty() => icon.trim().to_string(),
+        _ => "\u{EA86}".into(),
+    }
+}
+
+fn plugin_infos() -> Vec<PluginInfo> {
+    let config = window::config().unwrap_or_default();
+    window::with_host(|h| {
+        h.slots
+            .iter()
+            .map(|s| PluginInfo {
+                id: s.id().to_string(),
+                name: s.manifest.name.clone(),
+                description: s.manifest.description.clone(),
+                version: s.manifest.version.clone(),
+                bundled: s.bundled,
+                enabled: config.plugin_enabled(s.id()),
+                state: s.state,
+                status: s.status.clone(),
+                defs: s.manifest.settings.clone(),
+                values: s.settings.clone(),
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// Título/subtítulo de um item: o valor do campo `key` (ou um modelo com `{campo}`).
+fn fill_template(template: &str, item: &Value) -> String {
+    let field = |key: &str| match item.get(key) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(v) => v.to_string(),
+    };
+    if !template.contains('{') {
+        return field(template);
+    }
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let Some(end) = rest[start..].find('}') else { break };
+        out.push_str(&field(&rest[start + 1..start + end]));
+        rest = &rest[start + end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Item novo de uma lista, com os padrões (e o caminho escolhido, se houver).
+fn new_item(fields: &[SettingDef], picked: Option<(&str, &str)>) -> Value {
+    let mut item = Map::new();
+    for f in fields {
+        if !matches!(f.kind, SettingKind::Button { .. }) {
+            item.insert(f.key.clone(), f.default_value());
+        }
+    }
+    if let Some((key, path)) = picked {
+        item.insert(key.to_string(), json!(path));
+        // Nome a partir do arquivo/pasta.
+        if item.get("name").is_some_and(|v| v.as_str().is_some_and(str::is_empty)) {
+            let name = std::path::Path::new(path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            item.insert("name".into(), json!(name));
+        }
+    }
+    Value::Object(item)
+}
+
+/// Linha de configuração gerada a partir do esquema do plugin.
+fn setting_row(field: Field, def: &SettingDef, value: &Value) -> Row {
+    let control = match &def.kind {
+        SettingKind::Toggle { .. } => Control::Toggle(value.as_bool().unwrap_or(false)),
+        SettingKind::Slider { min, max, step, unit, min_label, .. } => {
+            let v = value.as_f64().unwrap_or(*min);
+            let label = match min_label {
+                Some(l) if v <= *min => l.clone(),
+                _ => {
+                    let num = if step.fract() == 0.0 { format!("{}", v.round()) } else { format!("{v:.1}").replace('.', ",") };
+                    format!("{num}{unit}")
+                }
+            };
+            Control::Slider(SliderSpec { value: v as f32, min: *min as f32, max: *max as f32, step: *step as f32 }, label)
+        }
+        SettingKind::Choice { options, .. } => {
+            let current = options.iter().position(|o| Some(o.value.as_str()) == value.as_str()).unwrap_or(0);
+            let total: usize = options.iter().map(|o| o.label.chars().count()).sum();
+            if options.len() <= 4 && total <= 32 {
+                Control::Segments(options.iter().map(|o| o.label.clone()).collect(), current)
+            } else {
+                Control::Cycle(options.get(current).map(|o| o.label.clone()).unwrap_or_default())
+            }
+        }
+        SettingKind::Multi { options, .. } => {
+            let selected: Vec<&str> = value.as_array().map(|a| a.iter().filter_map(|v| v.as_str()).collect()).unwrap_or_default();
+            Control::Chips(options.iter().map(|o| (o.label.clone(), selected.contains(&o.value.as_str()))).collect())
+        }
+        SettingKind::Text { placeholder, .. } => Control::Text {
+            value: value.as_str().unwrap_or("").to_string(),
+            placeholder: placeholder.clone(),
+            browse: false,
+        },
+        SettingKind::Path { folder, .. } => Control::Text {
+            value: value.as_str().unwrap_or("").to_string(),
+            placeholder: if *folder { "Nenhuma pasta".into() } else { "Nenhum arquivo".into() },
+            browse: true,
+        },
+        SettingKind::Button { label, .. } => Control::Button(label.clone()),
+        SettingKind::List { .. } => Control::None,
+    };
+    Row { field, title: def.title.clone(), desc: def.description.clone(), warn: false, control, enabled: true }
+}
+
+fn shell_open(target: &str) {
+    unsafe {
+        ShellExecuteW(None, w!("open"), &HSTRING::from(target), None, None, SW_SHOWNORMAL);
+    }
+}
+
+/// Seletor de arquivo ou pasta do Windows (modal). `filter`: "Nome|*.a;*.b".
+fn pick_path(owner: HWND, folder: bool, filter: Option<&str>) -> Option<String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH};
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let mut options = dialog.GetOptions().ok()?;
+        options |= FOS_FORCEFILESYSTEM;
+        if folder {
+            options |= FOS_PICKFOLDERS;
+        }
+        dialog.SetOptions(options).ok()?;
+        let (name, spec) = filter.map(|f| f.split_once('|').unwrap_or(("Arquivos", f))).unwrap_or(("", ""));
+        let (name, spec) = (HSTRING::from(name), HSTRING::from(spec));
+        let (all_name, all_spec) = (HSTRING::from("Todos os arquivos"), HSTRING::from("*.*"));
+        if !folder && !spec.is_empty() {
+            let specs = [
+                COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) },
+                COMDLG_FILTERSPEC { pszName: PCWSTR(all_name.as_ptr()), pszSpec: PCWSTR(all_spec.as_ptr()) },
+            ];
+            let _ = dialog.SetFileTypes(&specs);
+        }
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const _));
+        text
+    }
+}
+
 // --- Janela ---------------------------------------------------------------------------------
 
 fn accent_color() -> D2D1_COLOR_F {
-    // No tema escuro o Windows usa o tom claro 2 do destaque nos controles.
+    let (r, g, b) = accent_rgb();
+    rgba(r, g, b, 1.0)
+}
+
+/// Cor de destaque do Windows (tom claro 2, o que o sistema usa no tema escuro).
+pub fn accent_rgb() -> (u8, u8, u8) {
     UISettings::new()
         .and_then(|ui| ui.GetColorValue(UIColorType::AccentLight2))
-        .map(|c| rgba(c.R, c.G, c.B, 1.0))
-        .unwrap_or(rgba(0x99, 0xEB, 0xFF, 1.0))
+        .map(|c| (c.R, c.G, c.B))
+        .unwrap_or((0x99, 0xEB, 0xFF))
 }
 
 fn create(page: Page) -> Result<()> {
@@ -520,10 +961,17 @@ fn create(page: Page) -> Result<()> {
                 animating: false,
                 tracking_mouse: false,
                 recording: false,
+                rec_kind: HotkeyKind::Toggle,
                 hotkey_error: None,
                 monitors: window::monitors(),
                 autostart: tray::autostart_enabled(),
                 confirm_reset: false,
+                confirm_remove: None,
+                scroll: 0.0,
+                max_scroll: 0.0,
+                editing: None,
+                pick: None,
+                notice: None,
             })
         });
         SETTINGS_HWND.with(|c| c.set(Some(hwnd)));
@@ -531,6 +979,8 @@ fn create(page: Page) -> Result<()> {
         // Testes automatizados: mostra sem ativar (não rouba o foco de quem usa o PC).
         if std::env::var_os("ISLAND_TEST_NOACTIVATE").is_some() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // Capturas automáticas: por cima de tudo, sem roubar o foco de quem usa o PC.
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
@@ -548,7 +998,11 @@ fn teardown() {
     window::set_preview(false);
     if let Some(state) = state {
         if state.recording {
-            window::suspend_hotkey(false);
+            match state.rec_kind {
+                HotkeyKind::Toggle => window::suspend_hotkey(false),
+                HotkeyKind::Palette => window::suspend_palette_hotkey(false),
+                HotkeyKind::Pin => window::suspend_pin_hotkey(false),
+            }
         }
         if let Some(icon) = state.icon {
             unsafe {
@@ -622,23 +1076,50 @@ impl Painter<'_> {
         }
     }
 
+    /// Documento SVG ocupando `r` (no transform atual, que já tem a escala de DPI).
+    fn svg(&self, data: &str, r: D2D_RECT_F) {
+        unsafe {
+            let mut saved = Matrix3x2::default();
+            self.dc.GetTransform(&mut saved);
+            self.dc.SetTransform(&(Matrix3x2::translation(r.left, r.top) * saved));
+            let _ = Graphics::draw_svg(self.dc, data, r.right - r.left, r.bottom - r.top);
+            self.dc.SetTransform(&saved);
+        }
+    }
+
     fn text(&self, format: &IDWriteTextFormat, text: &str, r: D2D_RECT_F, color: D2D1_COLOR_F) {
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             self.brush.SetColor(&color);
-            self.dc.DrawText(&wide, format, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            self.dc.DrawText(&wide, format, &r, &self.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
 }
 
 // Chaves das animações.
-const KEY_NAV: u32 = 1;
-const KEY_NAV_HOVER: u32 = 100;
-const KEY_TOGGLE: u32 = 200;
-const KEY_SEGMENT: u32 = 300;
-const KEY_THUMB: u32 = 400;
-const KEY_HOVER: u32 = 500;
-const KEY_RECORD: u32 = 600;
+const KEY_NAV: u64 = 1;
+const KEY_NAV_HOVER: u64 = 100;
+const KEY_RECORD: u64 = 600;
+const KEY_SCROLL: u64 = 700;
+const KEY_TOGGLE: u64 = 1 << 40;
+const KEY_SEGMENT: u64 = 2 << 40;
+const KEY_THUMB: u64 = 3 << 40;
+const KEY_HOVER: u64 = 4 << 40;
+
+/// Rótulo de botão que é um ícone (um caractere da área privada da Segoe Fluent Icons).
+/// "\u{E838} Abrir pasta" → (Some(glifo), "Abrir pasta"); sem glifo na frente → (None, label).
+fn split_icon_label(label: &str) -> (Option<&str>, &str) {
+    let mut chars = label.char_indices();
+    match (chars.next(), chars.next()) {
+        (Some((_, c)), Some((i, ' '))) if ('\u{E000}'..='\u{F8FF}').contains(&c) => (Some(&label[..i]), label[i + 1..].trim_start()),
+        _ => (None, label),
+    }
+}
+
+fn is_icon_label(label: &str) -> bool {
+    let mut chars = label.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if ('\u{E000}'..='\u{F8FF}').contains(&c))
+}
 
 fn ms_label(ms: f32, zero: &str) -> String {
     if ms < 1.0 {
@@ -658,9 +1139,14 @@ impl Settings {
         if self.recording {
             self.stop_recording(true);
         }
+        self.commit_edit();
         self.page = page;
         self.focus = None;
         self.confirm_reset = false;
+        self.confirm_remove = None;
+        self.notice = None;
+        self.scroll = 0.0;
+        self.anims.retain(|(k, _)| *k != KEY_SCROLL);
         window::set_preview(page.previews());
         self.redraw();
     }
@@ -682,7 +1168,7 @@ impl Settings {
     }
 
     /// Valor animado que persegue `target` (suavização exponencial, quadro a quadro).
-    fn anim(&mut self, key: u32, target: f32, dt: f32) -> f32 {
+    fn anim(&mut self, key: u64, target: f32, dt: f32) -> f32 {
         let Some(slot) = self.anims.iter_mut().find(|(k, _)| *k == key) else {
             self.anims.push((key, target));
             return target;
@@ -725,7 +1211,7 @@ impl Settings {
         let selected = self.anim(KEY_NAV, self.page.index() as f32, dt);
         for (i, page) in Page::ALL.iter().copied().enumerate() {
             let r = rect(12.0, NAV_Y + i as f32 * (NAV_H + NAV_GAP), SIDEBAR_W - 24.0, NAV_H);
-            let hover = self.anim(KEY_NAV_HOVER + i as u32, self.hovered(Hit::Nav(page)) as u8 as f32, dt);
+            let hover = self.anim(KEY_NAV_HOVER + i as u64, self.hovered(Hit::Nav(page)) as u8 as f32, dt);
             let active = page == self.page;
             let bg = if active { 0.075 } else { 0.045 * hover };
             if bg > 0.0 {
@@ -741,38 +1227,203 @@ impl Settings {
         p.fill(rect(12.0, bar_y, 3.0, 16.0), 1.5, self.accent);
 
         // Conteúdo.
-        p.text(&self.fonts.title, self.page.title(), rect(CONTENT_X, 26.0, CONTENT_W, 42.0), white(1.0));
-        if let Some(hint) = self.page.hint() {
-            p.text(&self.fonts.hint, hint, rect(CONTENT_X + 2.0, 70.0, CONTENT_W, 20.0), white(0.62));
+        let (title, hint, back) = self.page_header();
+        let mut title_x = CONTENT_X;
+        if back {
+            let r = rect(CONTENT_X - 6.0, 30.0, 36.0, 36.0);
+            if self.hovered(Hit::Back) {
+                p.fill(r, 6.0, white(0.07));
+            }
+            p.text(&self.fonts.icon, "\u{E72B}", r, white(0.9));
+            self.hits.push((r, Hit::Back));
+            title_x += 38.0;
+        }
+        // Ícone da seção (o mesmo da barra lateral) ou o logo do plugin.
+        let logo = match self.page {
+            Page::Plugin(i) | Page::PluginItem(i, ..) => plugin_logo(i),
+            _ => None,
+        };
+        match logo {
+            Some(svg) => {
+                p.svg(&svg, rect(title_x + 2.0, 31.0, 32.0, 32.0));
+                title_x += 44.0;
+            }
+            None => {
+                p.text(&self.fonts.title_icon, self.page.glyph(), rect(title_x - 2.0, 29.0, 36.0, 36.0), white(0.9));
+                title_x += 42.0;
+            }
+        }
+        p.text(&self.fonts.title, &title, rect(title_x, 26.0, CONTENT_W - (title_x - CONTENT_X), 42.0), white(1.0));
+        let notice = self.notice.clone();
+        let hint_line = notice.as_ref().map(|(t, _)| t.clone()).or(hint);
+        if let Some(hint) = &hint_line {
+            let color = match &notice {
+                Some((_, true)) => rgba(0xFF, 0x99, 0xA4, 1.0),
+                Some((_, false)) => with_alpha(self.accent, 1.0),
+                None => white(0.62),
+            };
+            p.text(&self.fonts.hint, hint, rect(CONTENT_X + 2.0, 70.0, CONTENT_W, 20.0), color);
         }
         let rows = self.rows(&config);
-        let mut y = if self.page.hint().is_some() { ROWS_Y } else { ROWS_Y - 14.0 };
-        for row in &rows {
-            self.paint_row(&p, row, y, dt);
-            y += ROW_H + ROW_GAP;
+        let top = if hint_line.is_some() { ROWS_Y } else { ROWS_Y - 14.0 };
+        let visible = CLIENT_H - top - 12.0;
+        let heights: Vec<f32> = rows.iter().map(|r| self.row_height(r)).collect();
+        let content_h = heights.iter().map(|h| h + ROW_GAP).sum::<f32>() - ROW_GAP;
+        self.max_scroll = (content_h - visible).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.max_scroll);
+        let scroll = self.anim(KEY_SCROLL, self.scroll, dt);
+        let clip = rect(CONTENT_X - 4.0, top - 4.0, CONTENT_W + 8.0, visible + 8.0);
+        unsafe { dc.PushAxisAlignedClip(&clip, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED) };
+        let first_hit = self.hits.len();
+        let mut y = top - scroll;
+        for (row, h) in rows.iter().zip(&heights) {
+            if y + h >= clip.top && y <= clip.bottom {
+                self.paint_row(&p, row, y, *h, dt);
+            }
+            y += h + ROW_GAP;
+        }
+        unsafe { dc.PopAxisAlignedClip() };
+        // Só o que está à vista é clicável.
+        let mut i = first_hit;
+        while i < self.hits.len() {
+            let r = &mut self.hits[i].0;
+            r.top = r.top.max(clip.top);
+            r.bottom = r.bottom.min(clip.bottom);
+            if r.bottom <= r.top {
+                self.hits.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        // Barra de rolagem discreta.
+        if self.max_scroll > 0.0 {
+            let track_h = visible;
+            let thumb_h = (visible / content_h * track_h).max(32.0);
+            let thumb_y = top + (track_h - thumb_h) * (scroll / self.max_scroll).clamp(0.0, 1.0);
+            p.fill(rect(CLIENT_W - 12.0, thumb_y, 3.0, thumb_h), 1.5, white(0.22));
         }
         Ok(())
     }
 
-    fn paint_row(&mut self, p: &Painter, row: &Row, y: f32, dt: f32) {
-        let card = rect(CONTENT_X, y, CONTENT_W, ROW_H);
+    /// Título, dica e se mostra a seta de voltar.
+    fn page_header(&self) -> (String, Option<String>, bool) {
+        match self.page {
+            Page::Plugin(i) => match plugin_infos().into_iter().nth(i as usize) {
+                Some(info) => (info.name, Some(info.description), true),
+                None => ("Plugin".into(), None, true),
+            },
+            Page::PluginItem(pi, si, ii) => {
+                let infos = plugin_infos();
+                let Some(info) = infos.get(pi as usize) else { return ("Item".into(), None, true) };
+                let def = info.defs.get(si as usize);
+                let item = info.list_item(si, ii);
+                let title = def
+                    .and_then(|d| match &d.kind {
+                        SettingKind::List { item_title, .. } => item.as_ref().map(|v| fill_template(item_title, v)),
+                        _ => None,
+                    })
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "Novo item".into());
+                let hint = format!("{} › {}", info.name, def.map(|d| d.title.as_str()).unwrap_or(""));
+                (title, Some(hint), true)
+            }
+            page => (page.title().to_string(), page.hint().map(String::from), false),
+        }
+    }
+
+    /// Largura livre para título e descrição (o controle fica à direita).
+    /// Largura de um botão: só ícone, ícone + texto ou só texto.
+    fn button_width(&self, label: &str) -> f32 {
+        if is_icon_label(label) {
+            return ICON_BUTTON_W;
+        }
+        let (icon, text) = split_icon_label(label);
+        let extra = if icon.is_some() { BUTTON_ICON } else { 0.0 };
+        (self.graphics.measure(&self.fonts.control, text) + 32.0 + extra).ceil().max(88.0)
+    }
+
+    fn row_text_width(&self, row: &Row) -> f32 {
+        (CONTENT_W - ROW_PAD * 2.0 - self.control_width(row) - 24.0 - self.row_lead(row)).max(180.0)
+    }
+
+    /// Espaço à esquerda do texto: logo do plugin (lista de plugins) ou ícone da opção.
+    fn row_lead(&self, row: &Row) -> f32 {
+        if self.plugin_list_row(row).is_some() {
+            ROW_LOGO + 14.0
+        } else if self.row_glyph(row).is_some() {
+            ROW_ICON_W
+        } else {
+            0.0
+        }
+    }
+
+    fn row_glyph(&self, row: &Row) -> Option<&'static str> {
+        match self.page {
+            Page::Plugin(_) | Page::PluginItem(..) => None,
+            _ => row.field.glyph(),
+        }
+    }
+
+    /// Altura da linha: a padrão, ou mais se a descrição quebrar em várias linhas (até 3),
+    /// mantendo a mesma folga embaixo que em cima.
+    fn row_height(&self, row: &Row) -> f32 {
+        if row.desc.is_empty() {
+            return ROW_H;
+        }
+        let desc_h = self.graphics.measure_height(&self.fonts.row_desc, &row.desc, self.row_text_width(row)).min(DESC_MAX_H);
+        (ROW_DESC_Y + desc_h + ROW_BOTTOM_PAD).max(ROW_H).ceil()
+    }
+
+    /// Linha de um plugin na lista: clicar abre a página dele (a chave só liga/desliga).
+    fn plugin_list_row(&self, row: &Row) -> Option<u16> {
+        match (self.page, row.field) {
+            (Page::Plugins, Field::PluginToggle(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn paint_row(&mut self, p: &Painter, row: &Row, y: f32, h: f32, dt: f32) {
+        let card = rect(CONTENT_X, y, CONTENT_W, h);
         let enabled = row.enabled;
         let dim = if enabled { 1.0 } else { 0.38 };
+        let plugin_row = self.plugin_list_row(row);
         let row_hover = enabled
-            && matches!(row.control, Control::Toggle(_))
-            && self.hovered(Hit::Toggle(row.field));
-        let hover = self.anim(KEY_HOVER + row.field as u32, row_hover as u8 as f32, dt);
+            && match plugin_row {
+                Some(i) => self.hovered(Hit::Button(Field::PluginOpen(i))),
+                None => {
+                    matches!(row.control, Control::Toggle(_) | Control::ToggleButtons(..))
+                        && self.hovered(Hit::Toggle(row.field))
+                }
+            };
+        let hover = self.anim(KEY_HOVER + row.field.key(), row_hover as u8 as f32, dt);
         p.fill(card, 7.0, white(0.05 + 0.025 * hover));
         p.stroke(card, 7.0, white(0.055), 1.0);
 
+        // Logo do plugin / ícone da opção à esquerda.
+        let lead = self.row_lead(row);
+        if let Some(i) = plugin_row {
+            let top = y + (h - ROW_LOGO) / 2.0;
+            match plugin_logo(i) {
+                Some(svg) => p.svg(&svg, rect(CONTENT_X + ROW_PAD, top, ROW_LOGO, ROW_LOGO)),
+                None => {
+                    let tile = rect(CONTENT_X + ROW_PAD, top, ROW_LOGO, ROW_LOGO);
+                    p.fill(tile, 9.0, white(0.08));
+                    p.text(&self.fonts.icon, &plugin_glyph(i), tile, white(0.9 * dim));
+                }
+            }
+        } else if let Some(glyph) = self.row_glyph(row) {
+            p.text(&self.fonts.row_icon, glyph, rect(CONTENT_X + ROW_PAD - 4.0, y + 12.0, 26.0, 22.0), white(0.78 * dim));
+        }
         // O texto usa o espaço que o controle deixa livre à direita.
-        let text_w = (CONTENT_W - ROW_PAD * 2.0 - self.control_width(row) - 24.0).max(180.0);
-        p.text(&self.fonts.row_title, row.title, rect(CONTENT_X + ROW_PAD, y + 12.0, text_w, 22.0), white(dim));
+        let text_x = CONTENT_X + ROW_PAD + lead;
+        let text_w = self.row_text_width(row);
+        p.text(&self.fonts.row_title, &row.title, rect(text_x, y + 12.0, text_w, 22.0), white(dim));
         let desc_color = if row.warn { rgba(0xFF, 0x99, 0xA4, 1.0) } else { white(0.62 * dim) };
-        p.text(&self.fonts.row_desc, &row.desc, rect(CONTENT_X + ROW_PAD, y + 35.0, text_w, 32.0), desc_color);
+        let desc_h = (h - ROW_DESC_Y - ROW_BOTTOM_PAD + 4.0).max(32.0);
+        p.text(&self.fonts.row_desc, &row.desc, rect(text_x, y + ROW_DESC_Y, text_w, desc_h), desc_color);
 
         let x1 = CONTENT_X + CONTENT_W - ROW_PAD;
-        let cy = y + ROW_H / 2.0;
+        let cy = y + h / 2.0;
         match &row.control {
             Control::Toggle(on) => {
                 self.paint_toggle(p, row.field, *on, x1, cy, dim, dt);
@@ -780,35 +1431,168 @@ impl Settings {
                     self.hits.push((card, Hit::Toggle(row.field)));
                 }
             }
-            Control::Slider(spec) => self.paint_slider(p, row.field, *spec, x1, cy, dim, enabled, dt),
+            Control::Slider(spec, label) => self.paint_slider(p, row.field, *spec, label, x1, cy, dim, enabled, dt),
             Control::Segments(options, selected) => {
                 self.paint_segments(p, row.field, options, *selected, x1, cy, dim, enabled, dt)
             }
             Control::Cycle(text) => self.paint_cycle(p, row.field, text, x1, cy, dim, enabled),
             Control::Button(label) => {
-                let label = if row.field == Field::Reset && self.confirm_reset { "Confirmar?" } else { label };
+                let label = if row.field == Field::Reset && self.confirm_reset { "Confirmar?" } else { label.as_str() };
                 self.paint_button(p, Hit::Button(row.field), label, x1, cy, enabled);
             }
-            Control::Hotkey => self.paint_hotkey(p, x1, cy, dt),
+            Control::Buttons(buttons) => {
+                self.paint_buttons(p, buttons, x1, cy, enabled);
+            }
+            Control::ToggleButtons(on, buttons) => {
+                self.paint_toggle(p, row.field, *on, x1, cy, dim, dt);
+                if enabled {
+                    match plugin_row {
+                        // A linha abre o plugin; só a chave (e o "Ligado") liga/desliga.
+                        Some(i) => {
+                            self.hits.push((card, Hit::Button(Field::PluginOpen(i))));
+                            let label_w = self.graphics.measure(&self.fonts.value, "Desligado");
+                            let switch = rect(x1 - TOGGLE_W - 12.0 - label_w, cy - 16.0, TOGGLE_W + 12.0 + label_w + 6.0, 32.0);
+                            self.hits.push((switch, Hit::Toggle(row.field)));
+                        }
+                        None => self.hits.push((card, Hit::Toggle(row.field))),
+                    }
+                }
+                let left = x1 - TOGGLE_W - 12.0 - self.graphics.measure(&self.fonts.control, "Desligado") - 20.0;
+                self.paint_buttons(p, buttons, left, cy, true);
+            }
+            Control::Chips(chips) => self.paint_chips(p, row.field, chips, x1, cy, enabled),
+            Control::Text { value, placeholder, browse } => {
+                self.paint_text_field(p, row.field, value, placeholder, *browse, x1, cy, enabled)
+            }
+            Control::Hotkey(kind) => self.paint_hotkey(p, *kind, x1, cy, dt),
+            Control::None => {}
+        }
+    }
+
+    /// Botões alinhados à direita em `x1` (o primeiro fica mais à direita).
+    fn paint_buttons(&mut self, p: &Painter, buttons: &[(String, Field)], x1: f32, cy: f32, enabled: bool) -> f32 {
+        let mut x = x1;
+        for (label, field) in buttons {
+            let label = if self.confirm_remove == Some(*field) { "Confirmar?" } else { label.as_str() };
+            x = self.paint_button(p, Hit::Button(*field), label, x, cy, enabled) - 8.0;
+        }
+        x
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_chips(&mut self, p: &Painter, field: Field, chips: &[(String, bool)], x1: f32, cy: f32, enabled: bool) {
+        let mut x = x1;
+        for (i, (label, on)) in chips.iter().enumerate().rev() {
+            let w = (self.graphics.measure(&self.fonts.control, label) + 26.0).ceil();
+            let r = rect(x - w, cy - 14.0, w, 28.0);
+            let hit = Hit::Chip(field, i);
+            if *on {
+                p.fill(r, 14.0, with_alpha(self.accent, if self.hovered(hit) { 0.9 } else { 1.0 }));
+                p.text(&self.fonts.control, label, r, rgba(0, 0, 0, 0.9));
+            } else {
+                p.fill(r, 14.0, white(if self.hovered(hit) { 0.1 } else { 0.055 }));
+                p.stroke(r, 14.0, white(0.12), 1.0);
+                p.text(&self.fonts.control, label, r, white(0.85));
+            }
+            if enabled {
+                self.hits.push((r, hit));
+            }
+            x = r.left - 6.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_text_field(
+        &mut self,
+        p: &Painter,
+        field: Field,
+        value: &str,
+        placeholder: &str,
+        browse: bool,
+        x1: f32,
+        cy: f32,
+        enabled: bool,
+    ) {
+        let mut right = x1;
+        if browse {
+            right = self.paint_button(p, Hit::Browse(field), "Procurar…", x1, cy, enabled) - 8.0;
+        }
+        let width = if browse { 300.0 } else { 340.0 };
+        let r = rect(right - width, cy - CONTROL_H / 2.0, width, CONTROL_H);
+        let editing = self.editing.as_ref().filter(|(f, _)| *f == field).map(|(_, e)| e.clone());
+        p.fill(r, 6.0, white(if editing.is_some() { 0.035 } else if self.hovered(Hit::Text(field)) { 0.08 } else { 0.06 }));
+        p.stroke(r, 6.0, white(0.09), 1.0);
+        let inner = rect(r.left + 10.0, r.top, width - 20.0, CONTROL_H);
+        unsafe { p.dc.PushAxisAlignedClip(&inner, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED) };
+        match &editing {
+            Some(edit) => {
+                p.fill(rect(r.left + 1.0, r.bottom - 2.0, width - 2.0, 2.0), 1.0, self.accent);
+                let caret_w = self.graphics.measure(&self.fonts.field, &edit.text[..edit.caret()]);
+                let shift = (caret_w - (inner.right - inner.left) + 6.0).max(0.0);
+                if let Some((a, b)) = edit.selection() {
+                    let xa = self.graphics.measure(&self.fonts.field, &edit.text[..a]);
+                    let xb = self.graphics.measure(&self.fonts.field, &edit.text[..b]);
+                    p.fill(rect(inner.left - shift + xa, cy - 10.0, xb - xa, 20.0), 0.0, with_alpha(self.accent, 0.35));
+                }
+                p.text(&self.fonts.field, &edit.text, rect(inner.left - shift, r.top, 4000.0, CONTROL_H), white(1.0));
+                p.fill(rect(inner.left - shift + caret_w, cy - 9.0, 1.5, 18.0), 0.0, white(0.95));
+            }
+            None if value.is_empty() => p.text(&self.fonts.field, placeholder, inner, white(0.38)),
+            None => {
+                // Caminhos longos: mostra o fim (o nome do arquivo importa mais).
+                let full_w = self.graphics.measure(&self.fonts.field, value);
+                let avail = inner.right - inner.left;
+                let x = if full_w > avail { inner.right - full_w } else { inner.left };
+                p.text(&self.fonts.field, value, rect(x, r.top, full_w + 8.0, CONTROL_H), white(if enabled { 0.92 } else { 0.4 }));
+            }
+        }
+        unsafe { p.dc.PopAxisAlignedClip() };
+        if enabled {
+            self.hits.push((r, Hit::Text(field)));
         }
     }
 
     /// Largura (DIPs) que o controle da linha ocupa à direita.
     fn control_width(&self, row: &Row) -> f32 {
         let measure = |text: &str| self.graphics.measure(&self.fonts.control, text);
+        let button_w = |l: &str| self.button_width(l);
         match &row.control {
             Control::Toggle(_) => TOGGLE_W + 12.0 + measure("Desligado"),
-            Control::Slider(_) => SLIDER_W + VALUE_W + 16.0,
+            Control::Slider(..) => SLIDER_W + VALUE_W + 16.0,
             Control::Segments(options, _) => options.iter().map(|o| (measure(o) + 28.0).ceil()).sum::<f32>() + 6.0,
             Control::Cycle(_) => 280.0,
-            Control::Button(label) => (measure(label) + 32.0).max(88.0),
-            Control::Hotkey => 300.0,
+            Control::Button(label) => button_w(label),
+            Control::Buttons(buttons) => buttons.iter().map(|(l, _)| button_w(l) + 8.0).sum(),
+            Control::ToggleButtons(_, buttons) => {
+                TOGGLE_W + 32.0 + measure("Desligado") + buttons.iter().map(|(l, _)| button_w(l) + 8.0).sum::<f32>()
+            }
+            Control::Chips(chips) => chips.iter().map(|(l, _)| (measure(l) + 32.0).ceil()).sum(),
+            Control::Text { browse, .. } => if *browse { 300.0 + 108.0 } else { 340.0 },
+            Control::Hotkey(kind) => {
+                // Teclas + "Remover" + "Alterar", como `paint_hotkey` desenha.
+                let current = window::config().and_then(|c| match kind {
+                    HotkeyKind::Toggle => c.toggle_hotkey,
+                    HotkeyKind::Palette => c.palette_hotkey,
+                    HotkeyKind::Pin => c.pin_hotkey,
+                });
+                let keys: f32 = match current {
+                    Some(h) => h
+                        .parts()
+                        .iter()
+                        .map(|p| (self.graphics.measure(&self.fonts.key, p) + 22.0).ceil().max(34.0) + 6.0)
+                        .sum(),
+                    None => measure("Nenhum") + 6.0,
+                };
+                let buttons = button_w(L_CHANGE) + if current.is_some() { button_w(L_REMOVE) + 8.0 } else { 0.0 };
+                (keys + 16.0 + buttons).max(300.0)
+            }
+            Control::None => 0.0,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn paint_toggle(&mut self, p: &Painter, field: Field, on: bool, x1: f32, cy: f32, dim: f32, dt: f32) {
-        let t = self.anim(KEY_TOGGLE + field as u32, on as u8 as f32, dt);
+        let t = self.anim(KEY_TOGGLE + field.key(), on as u8 as f32, dt);
         let r = rect(x1 - TOGGLE_W, cy - TOGGLE_H / 2.0, TOGGLE_W, TOGGLE_H);
         p.fill(r, TOGGLE_H / 2.0, with_alpha(self.accent, t * dim));
         if t < 1.0 {
@@ -824,11 +1608,10 @@ impl Settings {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn paint_slider(&mut self, p: &Painter, field: Field, spec: SliderSpec, x1: f32, cy: f32, dim: f32, enabled: bool, dt: f32) {
+    fn paint_slider(&mut self, p: &Painter, field: Field, spec: SliderSpec, label: &str, x1: f32, cy: f32, dim: f32, enabled: bool, dt: f32) {
         let tx = x1 - SLIDER_W;
         let frac = ((spec.value - spec.min) / (spec.max - spec.min)).clamp(0.0, 1.0);
-        let label = slider_label(field, spec.value);
-        p.text(&self.fonts.value, &label, rect(tx - VALUE_W - 16.0, cy - 10.0, VALUE_W, 20.0), white(0.82 * dim));
+        p.text(&self.fonts.value, label, rect(tx - VALUE_W - 16.0, cy - 10.0, VALUE_W, 20.0), white(0.82 * dim));
         p.fill(rect(tx, cy - 2.0, SLIDER_W, 4.0), 2.0, white(0.33 * dim));
         p.fill(rect(tx, cy - 2.0, SLIDER_W * frac, 4.0), 2.0, with_alpha(self.accent, dim));
         let thumb_x = tx + SLIDER_W * frac;
@@ -839,7 +1622,7 @@ impl Settings {
         } else {
             1.0
         };
-        let grow = self.anim(KEY_THUMB + field as u32, target, dt);
+        let grow = self.anim(KEY_THUMB + field.key(), target, dt);
         p.circle(thumb_x, cy, 10.0, with_alpha(rgba(0x45, 0x45, 0x45, 1.0), dim.max(0.6)));
         p.circle(thumb_x, cy, 10.0 - 0.5, with_alpha(rgba(0x45, 0x45, 0x45, 1.0), dim.max(0.6)));
         p.circle(thumb_x, cy, 5.0 * grow, with_alpha(self.accent, dim));
@@ -857,7 +1640,7 @@ impl Settings {
         &mut self,
         p: &Painter,
         field: Field,
-        options: &[&'static str],
+        options: &[String],
         selected: usize,
         x1: f32,
         cy: f32,
@@ -880,7 +1663,7 @@ impl Settings {
             })
             .collect();
         // Destaque deslizante entre o segmento anterior e o novo.
-        let pos = self.anim(KEY_SEGMENT + field as u32, selected as f32, dt).clamp(0.0, (options.len() - 1) as f32);
+        let pos = self.anim(KEY_SEGMENT + field.key(), selected as f32, dt).clamp(0.0, (options.len() - 1) as f32);
         let i0 = pos.floor() as usize;
         let i1 = (i0 + 1).min(options.len() - 1);
         let f = pos - i0 as f32;
@@ -932,7 +1715,8 @@ impl Settings {
 
     /// Botão alinhado à direita em `x1`. Retorna a borda esquerda.
     fn paint_button(&mut self, p: &Painter, hit: Hit, label: &str, x1: f32, cy: f32, enabled: bool) -> f32 {
-        let width = (self.graphics.measure(&self.fonts.control, label) + 32.0).ceil().max(88.0);
+        let icon = is_icon_label(label);
+        let width = self.button_width(label);
         let r = rect(x1 - width, cy - CONTROL_H / 2.0, width, CONTROL_H);
         let pressed = self.pressed == Some(hit) && self.hovered(hit);
         let bg = if !enabled {
@@ -946,30 +1730,46 @@ impl Settings {
         };
         p.fill(r, 6.0, white(bg));
         p.stroke(r, 6.0, white(0.08), 1.0);
-        p.text(&self.fonts.control, label, r, white(if enabled { 1.0 } else { 0.4 }));
+        let fg = white(if enabled { 1.0 } else { 0.4 });
+        match split_icon_label(label) {
+            _ if icon => p.text(&self.fonts.icon, label, r, fg),
+            (Some(glyph), text) => {
+                // Ícone + texto, centralizados juntos.
+                let tw = self.graphics.measure(&self.fonts.control, text);
+                let x = r.left + ((r.right - r.left) - (BUTTON_ICON + tw)) / 2.0;
+                p.text(&self.fonts.button_icon, glyph, rect(x - 2.0, r.top, 16.0, CONTROL_H), white(if enabled { 0.85 } else { 0.35 }));
+                p.text(&self.fonts.control, text, rect(x + BUTTON_ICON, r.top, tw + 4.0, CONTROL_H), fg);
+            }
+            (None, text) => p.text(&self.fonts.control, text, r, fg),
+        }
         if enabled {
             self.hits.push((r, hit));
         }
         r.left
     }
 
-    fn paint_hotkey(&mut self, p: &Painter, x1: f32, cy: f32, dt: f32) {
-        let current = window::config().and_then(|c| c.toggle_hotkey);
-        let mut left = if self.recording {
-            self.paint_button(p, Hit::HotkeyChange, "Cancelar", x1, cy, true)
+    fn paint_hotkey(&mut self, p: &Painter, kind: HotkeyKind, x1: f32, cy: f32, dt: f32) {
+        let current = window::config().and_then(|c| match kind {
+            HotkeyKind::Toggle => c.toggle_hotkey,
+            HotkeyKind::Palette => c.palette_hotkey,
+            HotkeyKind::Pin => c.pin_hotkey,
+        });
+        let recording = self.recording && self.rec_kind == kind;
+        let mut left = if recording {
+            self.paint_button(p, Hit::HotkeyChange(kind), "Cancelar", x1, cy, true)
         } else {
-            let change = self.paint_button(p, Hit::HotkeyChange, "Alterar", x1, cy, true);
+            let change = self.paint_button(p, Hit::HotkeyChange(kind), L_CHANGE, x1, cy, true);
             if current.is_some() {
-                self.paint_button(p, Hit::HotkeyClear, "Remover", change - 8.0, cy, true)
+                self.paint_button(p, Hit::HotkeyClear(kind), L_REMOVE, change - 8.0, cy, true)
             } else {
                 change
             }
         };
         left -= 16.0;
-        if self.recording {
+        if recording {
             // Caixa pulsando enquanto espera as teclas.
             let phase = self.anim(KEY_RECORD, 1.0, dt);
-            let text = "Pressione as teclas…";
+            let text = "Pressione as teclas (ou só a Win)…";
             let width = self.graphics.measure(&self.fonts.control, text) + 32.0;
             let r = rect(left - width, cy - 15.0, width, 30.0);
             p.fill(r, 6.0, with_alpha(self.accent, 0.12 * phase));
@@ -977,7 +1777,9 @@ impl Settings {
             p.text(&self.fonts.control, text, r, white(1.0));
             return;
         }
-        self.anims.retain(|(k, _)| *k != KEY_RECORD);
+        if !self.recording {
+            self.anims.retain(|(k, _)| *k != KEY_RECORD);
+        }
         match current {
             Some(hotkey) => {
                 // Teclas como "keycaps", da direita para a esquerda.
@@ -998,22 +1800,26 @@ impl Settings {
     // --- Linhas de cada página --------------------------------------------------------------
 
     fn rows(&self, c: &Config) -> Vec<Row> {
-        let row = |field, title, desc: &str, control| Row {
+        let row = |field, title: &str, desc: &str, control| Row {
             field,
-            title,
+            title: title.to_string(),
             desc: desc.to_string(),
             warn: false,
             control,
             enabled: true,
         };
-        let slider = |value: f32, min: f32, max: f32, step: f32| Control::Slider(SliderSpec { value, min, max, step });
-        let segments = |labels: Vec<&'static str>, selected: usize| Control::Segments(labels, selected);
+        let slider = |field: Field, value: f32, min: f32, max: f32, step: f32| {
+            Control::Slider(SliderSpec { value, min, max, step }, slider_label(field, value))
+        };
+        let segments = |labels: Vec<&'static str>, selected: usize| {
+            Control::Segments(labels.into_iter().map(String::from).collect(), selected)
+        };
         match self.page {
             Page::General => vec![
                 row(Field::Autostart, "Iniciar com o Windows", "Abre a ilha automaticamente quando você entra no Windows.", Control::Toggle(self.autostart)),
                 row(Field::HideFullscreen, "Esconder em tela cheia", "Some durante vídeos, jogos e apresentações em tela cheia.", Control::Toggle(c.hide_in_fullscreen)),
-                row(Field::OpenFolder, "Arquivo de configurações", "%APPDATA%\\dynamic-island\\config.toml — dá para editar à mão.", Control::Button("Abrir pasta")),
-                row(Field::Reset, "Restaurar padrões", "Volta todas as opções ao padrão (exceto iniciar com o Windows).", Control::Button("Restaurar")),
+                row(Field::OpenFolder, "Arquivo de configurações", "%APPDATA%\\dynamic-island\\config.toml — dá para editar à mão.", Control::Button("\u{E838} Abrir pasta".into())),
+                row(Field::Reset, "Restaurar padrões", "Volta todas as opções ao padrão (exceto iniciar com o Windows).", Control::Button("\u{E777} Restaurar".into())),
             ],
             Page::Reveal => {
                 let reveal = c.reveal_on_hover;
@@ -1021,7 +1827,7 @@ impl Settings {
                     row(Field::RevealOnHover, "Aparecer ao encostar o mouse no topo", "Leve o mouse até a borda de cima da tela.", Control::Toggle(reveal)),
                     Row {
                         enabled: reveal,
-                        ..row(Field::RevealDelay, "Atraso para aparecer", "Quanto tempo o mouse precisa ficar no topo.", slider(c.reveal_delay_ms as f32, 0.0, REVEAL_DELAY_MAX as f32, 50.0))
+                        ..row(Field::RevealDelay, "Atraso para aparecer", "Quanto tempo o mouse precisa ficar no topo.", slider(Field::RevealDelay, c.reveal_delay_ms as f32, 0.0, REVEAL_DELAY_MAX as f32, 50.0))
                     },
                     Row {
                         enabled: reveal,
@@ -1029,34 +1835,67 @@ impl Settings {
                     },
                     Row {
                         enabled: reveal && c.trigger_zone == TriggerZone::Custom,
-                        ..row(Field::TriggerWidth, "Largura da área", "Largura da área personalizada, centrada na ilha.", slider(c.trigger_width as f32, 200.0, 2400.0, 20.0))
+                        ..row(Field::TriggerWidth, "Largura da área", "Largura da área personalizada, centrada na ilha.", slider(Field::TriggerWidth, c.trigger_width as f32, 200.0, 2400.0, 20.0))
                     },
-                    row(Field::HideDelay, "Atraso para esconder", "Quanto tempo depois de o mouse sair da ilha.", slider(c.hide_delay_ms as f32, 0.0, HIDE_DELAY_MAX as f32, 50.0)),
+                    row(Field::HideDelay, "Atraso para esconder", "Quanto tempo depois de o mouse sair da ilha.", slider(Field::HideDelay, c.hide_delay_ms as f32, 0.0, HIDE_DELAY_MAX as f32, 50.0)),
                 ]
             }
             Page::Behavior => vec![
                 row(Field::ExpandOnHover, "Expandir ao parar o mouse em cima", "Desligado, a ilha expande com um clique ou pelo atalho.", Control::Toggle(c.expand_on_hover)),
                 Row {
                     enabled: c.expand_on_hover,
-                    ..row(Field::ExpandDelay, "Atraso para expandir", "Tempo com o mouse parado sobre a ilha.", slider(c.expand_delay_ms as f32, 0.0, EXPAND_DELAY_MAX as f32, 50.0))
+                    ..row(Field::ExpandDelay, "Atraso para expandir", "Tempo com o mouse parado sobre a ilha.", slider(Field::ExpandDelay, c.expand_delay_ms as f32, 0.0, EXPAND_DELAY_MAX as f32, 50.0))
                 },
                 row(Field::CompactClick, "Clique na ilha compacta", "O que um clique faz com a ilha fechada.", segments(CompactClick::ALL.iter().map(|o| o.label()).collect(), c.compact_click.index())),
                 row(Field::AlwaysVisible, "Sempre visível", "A ilha compacta fica sempre à vista, sem precisar do mouse.", Control::Toggle(c.always_visible)),
                 row(Field::VisibleWhilePlaying, "Visível enquanto toca mídia", "Fica à vista enquanto uma música ou um vídeo estiver tocando.", Control::Toggle(c.visible_while_playing)),
             ],
             Page::Shortcut => {
-                let (desc, warn) = if self.recording {
-                    ("Pressione a combinação. Esc cancela.".to_string(), false)
-                } else if let Some(error) = &self.hotkey_error {
-                    (error.clone(), true)
-                } else if !window::hotkey_registered() {
-                    ("Outro programa já usa esta combinação: escolha outra.".to_string(), true)
-                } else {
-                    ("Abre e fecha a ilha de qualquer lugar.".to_string(), false)
+                let describe = |kind: HotkeyKind, registered: bool, normal: &str| {
+                    if self.recording && self.rec_kind == kind {
+                        ("Pressione a combinação. Esc cancela.".to_string(), false)
+                    } else if let Some((k, error)) = self.hotkey_error.as_ref().filter(|(k, _)| *k == kind) {
+                        let _ = k;
+                        (error.clone(), true)
+                    } else if !registered {
+                        ("Outro programa já usa esta combinação: escolha outra.".to_string(), true)
+                    } else {
+                        (normal.to_string(), false)
+                    }
                 };
+                let toggle_registered = window::hotkey_registered() || c.toggle_hotkey.is_none();
+                let palette_registered = window::palette_hotkey_registered() || c.palette_hotkey.is_none();
+                let (desc, warn) = describe(HotkeyKind::Toggle, toggle_registered, "Abre e fecha a ilha de qualquer lugar.");
+                let (pdesc, pwarn) = describe(
+                    HotkeyKind::Palette,
+                    palette_registered,
+                    "Abre a paleta: apps, comandos dos plugins, configurações e calculadora.",
+                );
+                let pin_registered = window::pin_hotkey_registered() || c.pin_hotkey.is_none();
+                let (xdesc, xwarn) = describe(
+                    HotkeyKind::Pin,
+                    pin_registered,
+                    "Alterna “Sempre visível”: a ilha fica à vista ou volta a se esconder.",
+                );
                 let has_hotkey = c.toggle_hotkey.is_some();
                 vec![
-                    Row { field: Field::Hotkey, title: "Atalho", desc, warn, control: Control::Hotkey, enabled: true },
+                    Row { field: Field::Hotkey, title: "Atalho da ilha".into(), desc, warn, control: Control::Hotkey(HotkeyKind::Toggle), enabled: true },
+                    Row {
+                        field: Field::PaletteHotkey,
+                        title: "Paleta de comandos".into(),
+                        desc: pdesc,
+                        warn: pwarn,
+                        control: Control::Hotkey(HotkeyKind::Palette),
+                        enabled: true,
+                    },
+                    Row {
+                        field: Field::PinHotkey,
+                        title: "Fixar ou soltar a ilha".into(),
+                        desc: xdesc,
+                        warn: xwarn,
+                        control: Control::Hotkey(HotkeyKind::Pin),
+                        enabled: true,
+                    },
                     Row {
                         enabled: has_hotkey,
                         ..row(Field::HotkeyAction, "Com a ilha aberta, o atalho", "Alternar: abre e fecha. Só abrir: nunca fecha a ilha.", segments(HotkeyAction::ALL.iter().map(|a| a.label()).collect(), c.hotkey_action.index()))
@@ -1067,22 +1906,241 @@ impl Settings {
                     },
                     Row {
                         enabled: has_hotkey,
-                        ..row(Field::AutoClose, "Fechar sozinha", "Se o mouse não passar por ela (também fecha ao trocar de app).", slider(c.hotkey_auto_close_s as f32, 0.0, AUTO_CLOSE_MAX as f32, 1.0))
+                        ..row(Field::AutoClose, "Fechar sozinha", "Se o mouse não passar por ela (também fecha ao trocar de app).", slider(Field::AutoClose, c.hotkey_auto_close_s as f32, 0.0, AUTO_CLOSE_MAX as f32, 1.0))
                     },
                 ]
             }
             Page::Position => vec![
                 row(Field::Monitor, "Monitor", "Em qual tela a ilha fica.", Control::Cycle(self.monitor_label(&c.monitor))),
-                row(Field::Position, "Posição horizontal", "0% = esquerda, 100% = direita. Use as setas para ajuste fino.", slider(c.position * 100.0, 0.0, 100.0, 0.5)),
-                row(Field::Center, "Centralizar", "Volta a ilha para o meio da tela.", Control::Button("Centralizar")),
+                row(Field::Position, "Posição horizontal", "0% = esquerda, 100% = direita. Use as setas para ajuste fino.", slider(Field::Position, c.position * 100.0, 0.0, 100.0, 0.5)),
+                row(Field::Center, "Centralizar", "Volta a ilha para o meio da tela.", Control::Button("\u{E8E3} Centralizar".into())),
             ],
             Page::Appearance => vec![
-                row(Field::Size, "Tamanho", "Escala da ilha, além da escala do Windows.", slider(c.size * 100.0, SIZE_RANGE.0 * 100.0, SIZE_RANGE.1 * 100.0, 5.0)),
-                row(Field::Opacity, "Opacidade", "Quanto o preto da ilha cobre o que está atrás.", slider(c.opacity * 100.0, OPACITY_RANGE.0 * 100.0, OPACITY_RANGE.1 * 100.0, 1.0)),
+                row(Field::Size, "Tamanho", "Escala da ilha, além da escala do Windows.", slider(Field::Size, c.size * 100.0, SIZE_RANGE.0 * 100.0, SIZE_RANGE.1 * 100.0, 5.0)),
+                row(Field::CompactMaxWidth, "Largura máxima (compacta)", "Passando disso, o meio encolhe e os itens de menor prioridade saem.", slider(Field::CompactMaxWidth, c.compact_max_width as f32, COMPACT_MAX_RANGE.0 as f32, COMPACT_MAX_RANGE.1 as f32, 10.0)),
+                row(Field::ExpandedWidth, "Largura (expandida)", "Largura da ilha aberta. O Tamanho continua escalando tudo.", slider(Field::ExpandedWidth, c.expanded_width as f32, EXPANDED_WIDTH_RANGE.0 as f32, EXPANDED_WIDTH_RANGE.1 as f32, 10.0)),
+                row(Field::Opacity, "Opacidade", "Quanto o preto da ilha cobre o que está atrás.", slider(Field::Opacity, c.opacity * 100.0, OPACITY_RANGE.0 * 100.0, OPACITY_RANGE.1 * 100.0, 1.0)),
                 row(Field::Blur, "Desfocar o fundo", "Blur do que está atrás. Combine com uma opacidade menor.", Control::Toggle(c.blur)),
                 row(Field::Animation, "Animações", "Velocidade das transições da ilha.", segments(AnimationSpeed::ALL.iter().map(|a| a.label()).collect(), c.animation.index())),
             ],
+            Page::Plugins => self.plugins_rows(),
+            Page::Plugin(pi) => self.plugin_rows(pi),
+            Page::PluginItem(pi, si, ii) => self.item_rows(pi, si, ii),
         }
+    }
+
+    // --- Plugins ----------------------------------------------------------------------------
+
+    fn plugins_rows(&self) -> Vec<Row> {
+        let mut rows = vec![Row {
+            field: Field::InstallPlugin,
+            title: "Instalar plugin".into(),
+            desc: "Escolha a pasta de um plugin (com plugin.json): ela é copiada para a pasta de plugins.".into(),
+            warn: false,
+            control: Control::Buttons(vec![
+                ("\u{E896} Instalar…".into(), Field::InstallPlugin),
+                ("\u{E838} Abrir pasta".into(), Field::OpenPluginsFolder),
+                ("\u{E72C} Reiniciar todos".into(), Field::RestartPlugins),
+            ]),
+            enabled: true,
+        }];
+        for (i, info) in plugin_infos().into_iter().enumerate() {
+            let i = i as u16;
+            // Engrenagem (Segoe Fluent E713): a linha inteira também abre o plugin.
+            let mut buttons = vec![("\u{E713}".to_string(), Field::PluginOpen(i))];
+            if !info.bundled {
+                buttons.insert(0, (L_REMOVE.to_string(), Field::PluginRemove(i)));
+            }
+            let (state, warn) = info.state_line();
+            rows.push(Row {
+                field: Field::PluginToggle(i),
+                title: info.name.clone(),
+                desc: format!("{state}  ·  {}", info.description),
+                warn,
+                control: Control::ToggleButtons(info.enabled, buttons),
+                enabled: true,
+            });
+        }
+        rows
+    }
+
+    fn plugin_rows(&self, pi: u16) -> Vec<Row> {
+        let infos = plugin_infos();
+        let Some(info) = infos.get(pi as usize) else { return Vec::new() };
+        let (state, warn) = info.state_line();
+        let version = if info.version.is_empty() { String::new() } else { format!("  ·  versão {}", info.version) };
+        let mut rows = vec![Row {
+            field: Field::PluginToggle(pi),
+            title: if info.enabled { "Ligado".into() } else { "Desligado".into() },
+            desc: format!("{state}{version}"),
+            warn,
+            control: Control::ToggleButtons(
+                info.enabled,
+                vec![("\u{E8A5} Ver log".into(), Field::PluginLog(pi)), ("\u{E72C} Reiniciar".into(), Field::PluginRestart(pi))],
+            ),
+            enabled: true,
+        }];
+        for (si, def) in info.defs.iter().enumerate() {
+            let si = si as u16;
+            let value = info.values.get(&def.key).cloned().unwrap_or_else(|| def.default_value());
+            if let SettingKind::List { item_title, item_subtitle, add_label, .. } = &def.kind {
+                rows.push(Row {
+                    field: Field::ListAdd(si),
+                    title: def.title.clone(),
+                    desc: def.description.clone(),
+                    warn: false,
+                    control: Control::Buttons(vec![(add_label.clone(), Field::ListAdd(si))]),
+                    enabled: true,
+                });
+                let items = value.as_array().cloned().unwrap_or_default();
+                if items.is_empty() {
+                    rows.push(Row {
+                        field: Field::ItemOpen(si, u16::MAX),
+                        title: "Nenhum item ainda".into(),
+                        desc: format!("Use \"{add_label}\"."),
+                        warn: false,
+                        control: Control::None,
+                        enabled: false,
+                    });
+                }
+                for (ii, item) in items.iter().enumerate() {
+                    let ii = ii as u16;
+                    let mut buttons = vec![
+                        ("Editar".to_string(), Field::ItemOpen(si, ii)),
+                        ("Remover".to_string(), Field::ItemRemove(si, ii)),
+                    ];
+                    if ii > 0 {
+                        buttons.push(("Subir".to_string(), Field::ItemUp(si, ii)));
+                    }
+                    let title = fill_template(item_title, item);
+                    rows.push(Row {
+                        field: Field::ItemOpen(si, ii),
+                        title: if title.trim().is_empty() { "(sem nome)".into() } else { format!("›  {title}") },
+                        desc: item_subtitle.as_deref().map(|t| fill_template(t, item)).unwrap_or_default(),
+                        warn: false,
+                        control: Control::Buttons(buttons),
+                        enabled: true,
+                    });
+                }
+                continue;
+            }
+            rows.push(setting_row(Field::Setting(si), def, &value));
+        }
+        rows
+    }
+
+    fn item_rows(&self, pi: u16, si: u16, ii: u16) -> Vec<Row> {
+        let infos = plugin_infos();
+        let Some(info) = infos.get(pi as usize) else { return Vec::new() };
+        let Some(SettingKind::List { fields, .. }) = info.defs.get(si as usize).map(|d| &d.kind) else { return Vec::new() };
+        let item = info.list_item(si, ii).unwrap_or(Value::Null);
+        fields
+            .iter()
+            .enumerate()
+            .map(|(fi, def)| {
+                let value = item.get(&def.key).cloned().unwrap_or_else(|| def.default_value());
+                setting_row(Field::ItemField(fi as u16), def, &value)
+            })
+            .collect()
+    }
+
+    /// Plugin da página atual (índice e informações).
+    fn page_plugin(&self) -> Option<(u16, PluginInfo)> {
+        let pi = match self.page {
+            Page::Plugin(pi) | Page::PluginItem(pi, ..) => pi,
+            _ => return None,
+        };
+        plugin_infos().into_iter().nth(pi as usize).map(|info| (pi, info))
+    }
+
+    /// Definição e valor atual do campo (configuração do plugin ou campo do item).
+    fn field_def(&self, field: Field) -> Option<(SettingDef, Value)> {
+        let (_, info) = self.page_plugin()?;
+        match (field, self.page) {
+            (Field::Setting(si), Page::Plugin(_)) => {
+                let def = info.defs.get(si as usize)?.clone();
+                let value = info.values.get(&def.key).cloned().unwrap_or_else(|| def.default_value());
+                Some((def, value))
+            }
+            (Field::ItemField(fi), Page::PluginItem(_, si, ii)) => {
+                let SettingKind::List { fields, .. } = &info.defs.get(si as usize)?.kind else { return None };
+                let def = fields.get(fi as usize)?.clone();
+                let value = info
+                    .list_item(si, ii)
+                    .and_then(|item| item.get(&def.key).cloned())
+                    .unwrap_or_else(|| def.default_value());
+                Some((def, value))
+            }
+            _ => None,
+        }
+    }
+
+    /// Grava o valor do campo (no plugin ou no item da lista).
+    fn write_field(&mut self, field: Field, value: Value) {
+        let Some((pi, info)) = self.page_plugin() else { return };
+        match (field, self.page) {
+            (Field::Setting(si), Page::Plugin(_)) => {
+                let Some(def) = info.defs.get(si as usize) else { return };
+                let key = def.key.clone();
+                window::with_host(|h| h.set_setting(&info.id, &key, value));
+            }
+            (Field::ItemField(fi), Page::PluginItem(_, si, ii)) => {
+                let Some(SettingKind::List { fields, .. }) = info.defs.get(si as usize).map(|d| &d.kind) else { return };
+                let Some(key) = fields.get(fi as usize).map(|f| f.key.clone()) else { return };
+                self.write_list(pi, si, |list| {
+                    if let Some(Value::Object(item)) = list.get_mut(ii as usize) {
+                        item.insert(key, value);
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    fn write_list(&mut self, pi: u16, si: u16, f: impl FnOnce(&mut Vec<Value>)) {
+        let Some(info) = plugin_infos().into_iter().nth(pi as usize) else { return };
+        let Some(def) = info.defs.get(si as usize) else { return };
+        let mut list = info.values.get(&def.key).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        f(&mut list);
+        let key = def.key.clone();
+        window::with_host(|h| h.set_setting(&info.id, &key, Value::Array(list)));
+    }
+
+    /// Ação num campo de plugin (chave, segmento, ciclo, chip).
+    fn plugin_control(&mut self, field: Field, hit: Hit) {
+        let Some((def, value)) = self.field_def(field) else { return };
+        let new = match (&def.kind, hit) {
+            (SettingKind::Toggle { .. }, Hit::Toggle(_)) => json!(!value.as_bool().unwrap_or(false)),
+            (SettingKind::Choice { options, .. }, Hit::Segment(_, i)) => match options.get(i) {
+                Some(o) => json!(o.value),
+                None => return,
+            },
+            (SettingKind::Choice { options, .. }, Hit::Cycle(_, dir)) => {
+                let current =
+                    options.iter().position(|o| Some(o.value.as_str()) == value.as_str()).unwrap_or(0) as i32;
+                let next = (current + dir).rem_euclid(options.len().max(1) as i32) as usize;
+                match options.get(next) {
+                    Some(o) => json!(o.value),
+                    None => return,
+                }
+            }
+            (SettingKind::Multi { options, .. }, Hit::Chip(_, i)) => {
+                let Some(option) = options.get(i) else { return };
+                let mut selected: Vec<String> = value
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if let Some(pos) = selected.iter().position(|v| *v == option.value) {
+                    selected.remove(pos);
+                } else {
+                    selected.push(option.value.clone());
+                    selected.sort_by_key(|v| options.iter().position(|o| o.value == *v).unwrap_or(usize::MAX));
+                }
+                json!(selected)
+            }
+            _ => return,
+        };
+        self.write_field(field, new);
     }
 
     // --- Monitores --------------------------------------------------------------------------
@@ -1112,8 +2170,37 @@ impl Settings {
     // --- Ações ------------------------------------------------------------------------------
 
     fn activate(&mut self, hit: Hit) {
+        // Clicar fora do campo em edição grava o que foi digitado.
+        if !matches!(hit, Hit::Text(_)) {
+            self.commit_edit();
+        }
+        if !matches!(hit, Hit::Button(Field::PluginRemove(_) | Field::ItemRemove(..))) {
+            self.confirm_remove = None;
+        }
         match hit {
             Hit::Nav(page) => self.go_to(page),
+            Hit::Back => match self.page {
+                Page::PluginItem(pi, ..) => self.go_to(Page::Plugin(pi)),
+                _ => self.go_to(Page::Plugins),
+            },
+            Hit::Toggle(Field::PluginToggle(i)) => {
+                if let Some(info) = plugin_infos().into_iter().nth(i as usize) {
+                    window::set_plugin_enabled(&info.id, !info.enabled);
+                }
+            }
+            Hit::Toggle(field @ (Field::Setting(_) | Field::ItemField(_)))
+            | Hit::Segment(field @ (Field::Setting(_) | Field::ItemField(_)), _)
+            | Hit::Cycle(field @ (Field::Setting(_) | Field::ItemField(_)), _)
+            | Hit::Chip(field, _) => self.plugin_control(field, hit),
+            Hit::Text(field) => self.start_edit(field),
+            Hit::Browse(field) => {
+                if let Some((def, _)) = self.field_def(field) {
+                    if let SettingKind::Path { folder, filter, .. } = def.kind {
+                        self.request_pick(Pick::Path { field, folder, filter });
+                    }
+                }
+            }
+            Hit::Button(field) if self.plugin_button(field) => {}
             Hit::Toggle(field) => self.toggle(field),
             Hit::Segment(field, index) => self.choose(field, index),
             Hit::Cycle(Field::Monitor, dir) => {
@@ -1126,13 +2213,28 @@ impl Settings {
             }
             Hit::Cycle(..) => {}
             Hit::Button(Field::OpenFolder) => open_config_folder(),
+            Hit::Button(Field::OpenPluginsFolder) => {
+                let dir = crate::plugins::plugins_folder();
+                let _ = std::fs::create_dir_all(&dir);
+                shell_open(&dir.display().to_string());
+            }
             Hit::Button(Field::Reset) => {
                 if self.confirm_reset {
                     self.confirm_reset = false;
                     self.hotkey_error = None;
                     let defaults = Config::default();
                     window::try_set_hotkey(defaults.toggle_hotkey);
-                    window::update_config(|c| *c = Config { toggle_hotkey: c.toggle_hotkey, ..defaults });
+                    window::try_set_palette_hotkey(defaults.palette_hotkey);
+                    window::try_set_pin_hotkey(defaults.pin_hotkey);
+                    window::update_config(|c| {
+                        *c = Config {
+                            toggle_hotkey: c.toggle_hotkey,
+                            palette_hotkey: c.palette_hotkey,
+                            pin_hotkey: c.pin_hotkey,
+                            plugins_disabled: c.plugins_disabled.clone(),
+                            ..defaults
+                        }
+                    });
                 } else {
                     self.confirm_reset = true;
                     unsafe {
@@ -1142,20 +2244,258 @@ impl Settings {
             }
             Hit::Button(Field::Center) => window::update_config(|c| c.position = 0.5),
             Hit::Button(_) => {}
-            Hit::HotkeyChange => {
+            Hit::HotkeyChange(kind) => {
                 if self.recording {
+                    let same = self.rec_kind == kind;
                     self.stop_recording(true);
+                    if !same {
+                        self.start_recording(kind);
+                    }
                 } else {
-                    self.start_recording();
+                    self.start_recording(kind);
                 }
             }
-            Hit::HotkeyClear => {
+            Hit::HotkeyClear(kind) => {
                 self.hotkey_error = None;
-                window::try_set_hotkey(None);
+                match kind {
+                    HotkeyKind::Toggle => window::try_set_hotkey(None),
+                    HotkeyKind::Palette => window::try_set_palette_hotkey(None),
+                    HotkeyKind::Pin => window::try_set_pin_hotkey(None),
+                };
             }
             Hit::Slider(_) => {}
         }
         self.redraw();
+    }
+
+    /// Botões das páginas de plugins. `true` = tratado.
+    fn plugin_button(&mut self, field: Field) -> bool {
+        let info_at = |i: u16| plugin_infos().into_iter().nth(i as usize);
+        match field {
+            Field::InstallPlugin => self.request_pick(Pick::Install),
+            Field::RestartPlugins => {
+                window::restart_plugins();
+                self.notice = Some(("Plugins reiniciados.".into(), false));
+            }
+            Field::PluginOpen(i) => self.go_to(Page::Plugin(i)),
+            Field::PluginRestart(i) => {
+                if let Some(info) = info_at(i) {
+                    if info.enabled {
+                        window::with_host(|h| h.restart(&info.id));
+                        self.notice = Some((format!("{} reiniciado.", info.name), false));
+                    } else {
+                        window::set_plugin_enabled(&info.id, true);
+                    }
+                }
+            }
+            Field::PluginLog(i) => {
+                if let Some(info) = info_at(i) {
+                    let log = crate::plugins::log_file(&info.id);
+                    if log.exists() {
+                        shell_open(&log.display().to_string());
+                    } else {
+                        self.notice = Some(("Este plugin ainda não escreveu nada no log.".into(), false));
+                    }
+                }
+            }
+            Field::PluginRemove(i) => {
+                if self.confirm_remove != Some(field) {
+                    self.confirm_remove = Some(field);
+                    return true;
+                }
+                self.confirm_remove = None;
+                if let Some(info) = info_at(i) {
+                    let config = window::config().unwrap_or_default();
+                    match window::with_host(|h| h.uninstall(&info.id, &config)) {
+                        Some(Ok(())) => self.notice = Some((format!("{} foi removido.", info.name), false)),
+                        Some(Err(e)) => self.notice = Some((e, true)),
+                        None => {}
+                    }
+                    window::rescan_plugins();
+                }
+            }
+            Field::Setting(si) => {
+                // Botão definido pelo plugin (com ou sem seletor).
+                let Some((_, info)) = self.page_plugin() else { return true };
+                let Some(def) = info.defs.get(si as usize) else { return true };
+                if let SettingKind::Button { pick, .. } = &def.kind {
+                    match pick.as_deref() {
+                        Some(kind @ ("folder" | "file")) => self.request_pick(Pick::Action {
+                            plugin: info.id.clone(),
+                            key: def.key.clone(),
+                            folder: kind == "folder",
+                        }),
+                        _ => {
+                            window::dispatch_action(&info.id, &def.key, Value::Null);
+                            self.notice = Some((format!("{}: feito.", def.title), false));
+                        }
+                    }
+                }
+            }
+            Field::ListAdd(si) => {
+                let Some((pi, info)) = self.page_plugin() else { return true };
+                let Some(SettingKind::List { add_pick, fields, .. }) = info.defs.get(si as usize).map(|d| d.kind.clone())
+                else {
+                    return true;
+                };
+                // `add_pick` = campo de caminho que o seletor preenche no item novo.
+                let pick_field = add_pick.as_deref().and_then(|key| fields.iter().find(|f| f.key == key));
+                match pick_field.map(|f| &f.kind) {
+                    Some(SettingKind::Path { folder, filter, .. }) => {
+                        let key = pick_field.map(|f| f.key.clone()).unwrap_or_default();
+                        self.request_pick(Pick::ListAdd { plugin: pi, setting: si, key, folder: *folder, filter: filter.clone() });
+                    }
+                    _ => {
+                        let item = new_item(&fields, None);
+                        let mut index = 0;
+                        self.write_list(pi, si, |list| {
+                            list.push(item);
+                            index = list.len() - 1;
+                        });
+                        self.go_to(Page::PluginItem(pi, si, index as u16));
+                    }
+                }
+            }
+            Field::ItemOpen(si, ii) if ii != u16::MAX => {
+                if let Some((pi, _)) = self.page_plugin() {
+                    self.go_to(Page::PluginItem(pi, si, ii));
+                }
+            }
+            Field::ItemUp(si, ii) => {
+                if let Some((pi, _)) = self.page_plugin() {
+                    self.write_list(pi, si, |list| {
+                        if (ii as usize) < list.len() && ii > 0 {
+                            list.swap(ii as usize, ii as usize - 1);
+                        }
+                    });
+                }
+            }
+            Field::ItemRemove(si, ii) => {
+                if self.confirm_remove != Some(field) {
+                    self.confirm_remove = Some(field);
+                    return true;
+                }
+                self.confirm_remove = None;
+                if let Some((pi, _)) = self.page_plugin() {
+                    self.write_list(pi, si, |list| {
+                        if (ii as usize) < list.len() {
+                            list.remove(ii as usize);
+                        }
+                    });
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // --- Campos de texto --------------------------------------------------------------------
+
+    fn start_edit(&mut self, field: Field) {
+        if self.editing.as_ref().is_some_and(|(f, _)| *f == field) {
+            return;
+        }
+        self.commit_edit();
+        let value = self.field_def(field).and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_default();
+        let mut edit = TextEdit::new(&value);
+        edit.select_all();
+        self.editing = Some((field, edit));
+    }
+
+    /// Grava o texto em edição (se mudou).
+    fn commit_edit(&mut self) {
+        let Some((field, edit)) = self.editing.take() else { return };
+        let old = self.field_def(field).and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_default();
+        let new = edit.text.trim().to_string();
+        if new != old {
+            self.write_field(field, json!(new));
+        }
+    }
+
+    // --- Seletores de arquivo ---------------------------------------------------------------
+
+    fn request_pick(&mut self, pick: Pick) {
+        self.pick = Some(pick);
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_SETTINGS_PICK, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    /// Resultado do seletor (já fora do diálogo modal).
+    fn picked(&mut self, pick: Pick, path: String) {
+        match pick {
+            Pick::Install => {
+                let config = window::config().unwrap_or_default();
+                let result = window::with_host(|h| h.install_from(std::path::Path::new(&path), &config));
+                match result {
+                    Some(Ok(id)) => {
+                        window::rescan_plugins();
+                        window::set_plugin_enabled(&id, true);
+                        self.notice = Some((format!("Plugin \"{id}\" instalado e ligado."), false));
+                    }
+                    Some(Err(e)) => self.notice = Some((e, true)),
+                    None => {}
+                }
+            }
+            Pick::Path { field, .. } => self.write_field(field, json!(path)),
+            Pick::Action { plugin, key, .. } => {
+                window::dispatch_action(&plugin, &key, json!(path));
+                self.notice = Some(("Feito. Veja o resultado na lista.".into(), false));
+            }
+            Pick::ListAdd { plugin, setting, key, .. } => {
+                let Some(info) = plugin_infos().into_iter().nth(plugin as usize) else { return };
+                let Some(SettingKind::List { fields, .. }) = info.defs.get(setting as usize).map(|d| d.kind.clone()) else {
+                    return;
+                };
+                let item = new_item(&fields, Some((&key, &path)));
+                let mut index = 0;
+                self.write_list(plugin, setting, |list| {
+                    list.push(item);
+                    index = list.len() - 1;
+                });
+                self.go_to(Page::PluginItem(plugin, setting, index as u16));
+            }
+        }
+        self.redraw();
+    }
+
+    /// Teclas com um campo de texto em edição. `true` = consumida.
+    fn edit_key(&mut self, vk: VIRTUAL_KEY) -> bool {
+        let Some((_, edit)) = self.editing.as_mut() else { return false };
+        match vk {
+            VK_RETURN | VK_TAB => {
+                self.commit_edit();
+            }
+            VK_ESCAPE => {
+                self.editing = None;
+            }
+            _ => {
+                if edit.on_key(vk, self.hwnd) == Key::NotHandled {
+                    return true;
+                }
+            }
+        }
+        self.redraw();
+        true
+    }
+
+    fn edit_char(&mut self, unit: u16) -> bool {
+        let Some((_, edit)) = self.editing.as_mut() else { return false };
+        // Enter/Tab/Esc chegam aqui também (já tratados no WM_KEYDOWN).
+        if unit < 0x20 {
+            return true;
+        }
+        edit.on_char(unit);
+        self.redraw();
+        true
+    }
+
+    fn scroll_by(&mut self, delta: f32) {
+        let target = (self.scroll + delta).clamp(0.0, self.max_scroll);
+        if target != self.scroll {
+            self.scroll = target;
+            self.redraw();
+        }
     }
 
     fn toggle(&mut self, field: Field) {
@@ -1216,7 +2556,10 @@ impl Settings {
             Field::AutoClose => window::update_config(|c| c.hotkey_auto_close_s = ms),
             Field::Position => window::update_config(|c| c.position = value / 100.0),
             Field::Size => window::update_config(|c| c.size = value / 100.0),
+            Field::CompactMaxWidth => window::update_config(|c| c.compact_max_width = value.round() as u32),
+            Field::ExpandedWidth => window::update_config(|c| c.expanded_width = value.round() as u32),
             Field::Opacity => window::update_config(|c| c.opacity = value / 100.0),
+            Field::Setting(_) | Field::ItemField(_) => self.write_field(field, json!(value)),
             _ => {}
         }
     }
@@ -1241,9 +2584,12 @@ impl Settings {
 
     // --- Gravação do atalho -----------------------------------------------------------------
 
-    fn start_recording(&mut self) {
+    fn start_recording(&mut self, kind: HotkeyKind) {
+        self.rec_kind = kind;
         // Sem isto, pressionar o atalho atual o dispararia em vez de gravá-lo.
         window::suspend_hotkey(true);
+        window::suspend_palette_hotkey(true);
+        window::suspend_pin_hotkey(true);
         REC_MODS.with(|m| m.set(0));
         REC_DONE.with(|d| d.set(false));
         let hook = unsafe {
@@ -1257,7 +2603,9 @@ impl Settings {
             }
             Err(_) => {
                 window::suspend_hotkey(false);
-                self.hotkey_error = Some("Não foi possível gravar o teclado agora.".to_string());
+                window::suspend_palette_hotkey(false);
+                window::suspend_pin_hotkey(false);
+                self.hotkey_error = Some((kind, "Não foi possível gravar o teclado agora.".to_string()));
             }
         }
     }
@@ -1277,6 +2625,8 @@ impl Settings {
         }
         if cancel {
             window::suspend_hotkey(false);
+            window::suspend_palette_hotkey(false);
+            window::suspend_pin_hotkey(false);
         }
     }
 
@@ -1291,7 +2641,7 @@ impl Settings {
         }
         if mods & (REC_CTRL | REC_ALT | REC_WIN) == 0 {
             // Sem modificador (ou só Shift) atrapalharia a digitação: continua gravando.
-            self.hotkey_error = Some("Inclua Ctrl, Alt ou Win na combinação.".to_string());
+            self.hotkey_error = Some((self.rec_kind, "Inclua Ctrl, Alt ou Win na combinação.".to_string()));
             REC_DONE.with(|d| d.set(false));
             return;
         }
@@ -1302,12 +2652,28 @@ impl Settings {
             }
         }
         let hotkey = Hotkey { modifiers, key };
+        let kind = self.rec_kind;
         self.stop_recording(false);
-        self.hotkey_error = if window::try_set_hotkey(Some(hotkey)) {
-            None
-        } else {
-            Some(format!("{hotkey} já é usado pelo Windows ou por outro programa. Tente outra."))
+        // Só o atalho gravado muda; o outro volta como estava.
+        let ok = match kind {
+            HotkeyKind::Toggle => {
+                window::suspend_palette_hotkey(false);
+                window::suspend_pin_hotkey(false);
+                window::try_set_hotkey(Some(hotkey))
+            }
+            HotkeyKind::Palette => {
+                window::suspend_hotkey(false);
+                window::suspend_pin_hotkey(false);
+                window::try_set_palette_hotkey(Some(hotkey))
+            }
+            HotkeyKind::Pin => {
+                window::suspend_hotkey(false);
+                window::suspend_palette_hotkey(false);
+                window::try_set_pin_hotkey(Some(hotkey))
+            }
         };
+        self.hotkey_error =
+            (!ok).then(|| (kind, format!("{hotkey} já é usado pelo Windows ou por outro programa. Tente outra.")));
     }
 
     fn set_scale(&mut self, scale: f32) {
@@ -1326,7 +2692,7 @@ fn slider_label(field: Field, value: f32) -> String {
     match field {
         Field::RevealDelay => ms_label(value, "Imediato"),
         Field::HideDelay | Field::ExpandDelay => ms_label(value, "Imediato"),
-        Field::TriggerWidth => format!("{} px", value.round()),
+        Field::TriggerWidth | Field::CompactMaxWidth | Field::ExpandedWidth => format!("{} px", value.round()),
         Field::AutoClose if value < 0.5 => "Nunca".to_string(),
         Field::AutoClose => format!("{} s", value.round()),
         Field::Position => format!("{value:.1}%").replace('.', ","),
@@ -1382,6 +2748,18 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         _ => 0,
     };
     let mods = REC_MODS.with(Cell::get);
+    // Win apertada e solta sem mais nada no meio: grava "Win" sozinha.
+    if down && bit == REC_WIN && mods & REC_WIN == 0 {
+        REC_WIN_ALONE.with(|w| w.set(mods == 0));
+    } else if down && bit != REC_WIN {
+        REC_WIN_ALONE.with(|w| w.set(false));
+    }
+    if !down && bit == REC_WIN && REC_WIN_ALONE.with(|w| w.replace(false)) && !REC_DONE.with(Cell::get) {
+        REC_DONE.with(|d| d.set(true));
+        if let Some(hwnd) = SETTINGS_HWND.with(Cell::get) {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_RECORDED, WPARAM(REC_WIN as usize), LPARAM(VK_LWIN.0 as isize)) };
+        }
+    }
     if bit != 0 {
         REC_MODS.with(|m| m.set(if down { mods | bit } else { mods & !bit }));
     } else if down && !REC_DONE.with(Cell::get) {
@@ -1492,8 +2870,42 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            with_settings(|s| s.scroll_by(-delta / 120.0 * 72.0));
+            LRESULT(0)
+        }
+
+        WM_CHAR => {
+            let unit = wparam.0 as u16;
+            if with_settings(|s| s.edit_char(unit)) == Some(true) {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_SETTINGS_PICK => {
+            // O diálogo é modal: roda fora do empréstimo do estado.
+            let pick = with_settings(|s| s.pick.take()).flatten();
+            if let Some(pick) = pick {
+                let (folder, filter) = match &pick {
+                    Pick::Install => (true, None),
+                    Pick::Path { folder, filter, .. } => (*folder, filter.clone()),
+                    Pick::Action { folder, .. } => (*folder, None),
+                    Pick::ListAdd { folder, filter, .. } => (*folder, filter.clone()),
+                };
+                if let Some(path) = pick_path(hwnd, folder, filter.as_deref()) {
+                    with_settings(|s| s.picked(pick, path));
+                }
+            }
+            LRESULT(0)
+        }
+
         WM_KEYDOWN => {
             let key = VIRTUAL_KEY(wparam.0 as u16);
+            if with_settings(|s| s.edit_key(key)) == Some(true) {
+                return LRESULT(0);
+            }
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let fine = if shift { 10.0 } else { 1.0 };
             match key {

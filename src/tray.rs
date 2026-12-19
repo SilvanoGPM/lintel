@@ -28,6 +28,8 @@ pub const WM_ISLAND_TOGGLE: u32 = WM_APP + 3;
 pub const WM_TRAY_MENU: u32 = WM_APP + 4;
 /// A ilha recebe esta mensagem para abrir a janela de configurações.
 pub const WM_OPEN_SETTINGS: u32 = WM_APP + 6;
+/// A ilha recebe esta mensagem para abrir a paleta de comandos.
+pub const WM_OPEN_PALETTE: u32 = WM_APP + 8;
 /// Eventos do ícone (cliques, menu de contexto), no formato NOTIFYICON_VERSION_4.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 5;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -37,6 +39,7 @@ const CMD_TOGGLE: u32 = 1;
 const CMD_AUTOSTART: u32 = 2;
 const CMD_QUIT: u32 = 3;
 const CMD_SETTINGS: u32 = 4;
+const CMD_PALETTE: u32 = 5;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("DynamicIsland");
@@ -46,6 +49,7 @@ struct TrayState {
     island: HWND,
     /// Texto do atalho mostrado no menu (só se ele foi registrado com sucesso).
     hotkey_label: Option<String>,
+    palette_label: Option<String>,
     icon: Option<HICON>,
     /// Mensagem que o Explorer manda ao (re)criar a barra de tarefas.
     taskbar_created: u32,
@@ -99,6 +103,7 @@ impl Tray {
                 *cell.borrow_mut() = Some(TrayState {
                     island,
                     hotkey_label,
+                    palette_label: None,
                     icon: None,
                     taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 })
@@ -116,6 +121,11 @@ impl Tray {
 /// Atualiza o atalho mostrado no menu (`None` = sem atalho registrado).
 pub fn set_hotkey_label(label: Option<String>) {
     with_tray(|t| t.hotkey_label = label);
+}
+
+/// Atalho da paleta mostrado no menu.
+pub fn set_palette_label(label: Option<String>) {
+    with_tray(|t| t.palette_label = label);
 }
 
 impl Drop for Tray {
@@ -219,7 +229,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 /// Mostra o menu e executa o comando escolhido. `below` = abre para baixo do ponto (usado
 /// no clique direito na ilha, que fica no topo da tela; na bandeja ele abre para cima).
 fn show_menu(hwnd: HWND, island: HWND, x: i32, y: i32, below: bool) {
-    let label = with_tray(|t| t.hotkey_label.clone()).flatten();
+    let (label, palette) = with_tray(|t| (t.hotkey_label.clone(), t.palette_label.clone())).unwrap_or_default();
     let autostart = autostart_enabled();
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -228,6 +238,11 @@ fn show_menu(hwnd: HWND, island: HWND, x: i32, y: i32, below: bool) {
             None => "Abrir ilha".to_string(),
         };
         let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE as usize, &HSTRING::from(open));
+        let palette = match palette {
+            Some(keys) => format!("Paleta de comandos\t{keys}"),
+            None => "Paleta de comandos".to_string(),
+        };
+        let _ = AppendMenuW(menu, MF_STRING, CMD_PALETTE as usize, &HSTRING::from(palette));
         let _ = AppendMenuW(menu, MF_STRING, CMD_SETTINGS as usize, w!("Configurações…"));
         let check = if autostart { MF_CHECKED } else { MF_UNCHECKED };
         let _ = AppendMenuW(menu, MF_STRING | check, CMD_AUTOSTART as usize, w!("Iniciar com o Windows"));
@@ -254,6 +269,9 @@ fn show_menu(hwnd: HWND, island: HWND, x: i32, y: i32, below: bool) {
             }
             CMD_SETTINGS => {
                 let _ = PostMessageW(Some(island), WM_OPEN_SETTINGS, WPARAM(0), LPARAM(0));
+            }
+            CMD_PALETTE => {
+                let _ = PostMessageW(Some(island), WM_OPEN_PALETTE, WPARAM(0), LPARAM(0));
             }
             CMD_AUTOSTART => set_autostart(!autostart),
             CMD_QUIT => PostQuitMessage(0),

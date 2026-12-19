@@ -3,12 +3,17 @@
 
 mod compositor;
 mod config;
+mod ipc;
 mod island;
+mod palette;
+mod plugins;
 mod render;
+mod scene;
 mod settings;
+mod textedit;
 mod tray;
-mod widgets;
 mod window;
+mod winkey;
 
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::HiDpi::{
@@ -16,6 +21,16 @@ use windows::Win32::UI::HiDpi::{
 };
 
 fn main() -> windows::core::Result<()> {
+    // Hooks e scripts: `--send <plugin>` entrega a entrada padrão a um plugin e sai.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--send") {
+        ipc::run_send(args.get(i + 1).map(String::as_str).unwrap_or(""));
+    }
+    // Já existe uma ilha desta instância: só repassa o pedido (configurações, paleta...).
+    let Some(_instance) = ipc::claim_instance(&ipc::command_from_args()) else {
+        return Ok(());
+    };
+
     unsafe {
         // Coordenadas em pixels reais, com reescala própria por monitor.
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;

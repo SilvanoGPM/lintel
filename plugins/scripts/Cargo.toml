@@ -1,0 +1,16 @@
+[package]
+name = "island-scripts"
+version = "1.0.0"
+edition = "2021"
+description = "Plugin de scripts da Dynamic Island (.bat, .cmd, .ps1, .exe)"
+
+[dependencies]
+island-sdk = { workspace = true }
+serde_json = { workspace = true }
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

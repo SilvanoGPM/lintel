@@ -1,0 +1,31 @@
+{
+  "id": "favorites",
+  "name": "Favoritos",
+  "description": "Pastas favoritas do Windows e do WSL (no Explorer, VS Code, Zed, Cursor ou Terminal) e links, como os favoritos do navegador.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-favorites.exe",
+  "icon": "E734",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "favorites", "title": "Favoritos", "type": "list", "item_title": "name", "item_subtitle": "path", "add_label": "Adicionar pasta", "add_pick": "path",
+      "fields": [
+        { "key": "name", "title": "Nome", "type": "text" },
+        { "key": "path", "title": "Pasta", "description": "Do Windows (C:\\...) ou do WSL (\\\\wsl.localhost\\Ubuntu\\home\\...).", "type": "path", "folder": true },
+        { "key": "open_with", "title": "Abrir com", "type": "choice",
+          "options": [ { "value": "default", "label": "Padrão" }, { "value": "explorer", "label": "Explorer" }, { "value": "vscode", "label": "VS Code" }, { "value": "zed", "label": "Zed" }, { "value": "cursor", "label": "Cursor" }, { "value": "terminal", "label": "Terminal" } ],
+          "default": "default" },
+        { "key": "pinned", "title": "Na ilha expandida", "type": "toggle", "default": true }
+      ] },
+    { "key": "links", "title": "Links", "description": "Como os favoritos do navegador: o título e o ícone do site vêm sozinhos.", "type": "list", "item_title": "name", "item_subtitle": "url", "add_label": "Adicionar link",
+      "fields": [
+        { "key": "url", "title": "Endereço", "description": "Ex.: github.com ou https://...", "type": "text" },
+        { "key": "name", "title": "Título", "description": "Vazio = o título da página (preenchido sozinho, e dá para editar).", "type": "text" },
+        { "key": "pinned", "title": "Na ilha expandida", "type": "toggle", "default": true }
+      ] },
+    { "key": "default_app", "title": "App padrão", "description": "Usado pelos favoritos com \"Abrir com: Padrão\".", "type": "choice",
+      "options": [ { "value": "explorer", "label": "Explorer" }, { "value": "vscode", "label": "VS Code" }, { "value": "zed", "label": "Zed" }, { "value": "cursor", "label": "Cursor" }, { "value": "terminal", "label": "Terminal" } ],
+      "default": "vscode" },
+    { "key": "show_apps", "title": "Botões de apps na ilha expandida", "description": "Ao lado de cada favorito: Explorer, editor e Terminal.", "type": "toggle", "default": true }
+  ]
+}
