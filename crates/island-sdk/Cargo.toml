@@ -2,7 +2,7 @@
 name = "island-sdk"
 version = "0.1.0"
 edition = "2021"
-description = "Protocolo e runtime dos plugins da Dynamic Island"
+description = "Protocolo e runtime dos plugins do Lintel"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

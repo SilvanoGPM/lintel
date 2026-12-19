@@ -3,7 +3,7 @@
   "name": "Claude Code",
   "description": "Avisa quando o Claude Code (Windows ou WSL) pede permissão, espera você ou termina uma tarefa, e mostra as sessões, os processos ativos e o uso semanal do plano.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-claude.exe",
   "icon": "E99A",
   "logo": "logo.svg",

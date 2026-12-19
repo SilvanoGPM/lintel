@@ -307,7 +307,7 @@ fn run(env: Arc<Env>, tab: Tab) {
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("IslandCleanupWindow"),
-            w!("Espaço em disco · Dynamic Island"),
+            w!("Espaço em disco · Lintel"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

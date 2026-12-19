@@ -2,7 +2,7 @@
 name = "island-cleanup"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de limpeza da Dynamic Island: explorador de espaço em disco (estilo WizTree) e limpeza de temporários, node_modules/builds e Docker/WSL"
+description = "Plugin de limpeza do Lintel: explorador de espaço em disco (estilo WizTree) e limpeza de temporários, node_modules/builds e Docker/WSL"
 
 [dependencies]
 island-sdk = { workspace = true }

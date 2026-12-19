@@ -37,8 +37,8 @@ pub fn instance() -> String {
 /// Título da janela da ilha (único por instância).
 pub fn window_title() -> String {
     match instance().as_str() {
-        "default" => "Dynamic Island".to_string(),
-        other => format!("Dynamic Island [{other}]"),
+        "default" => "Lintel".to_string(),
+        other => format!("Lintel [{other}]"),
     }
 }
 
@@ -159,6 +159,8 @@ pub fn handle(text: &str) {
             }
         }
         "install" => crate::settings::install_package_path(body.trim()),
+        // Sai como o "Sair" da bandeja: fecha as janelas, salva e encerra os plugins.
+        "quit" => unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) },
         "send" => {
             let Some(plugin) = words.next() else { return };
             let data = serde_json::from_str(body).unwrap_or(Value::String(body.to_string()));
@@ -265,7 +267,7 @@ fn insert_terminal(map: &mut serde_json::Map<String, Value>, console_pid: u32) {
     }
 }
 
-/// `dynamic-island --send <plugin>`: entrega a entrada padrão ao plugin. Sempre sai com 0.
+/// `lintel --send <plugin>`: entrega a entrada padrão ao plugin. Sempre sai com 0.
 pub fn run_send(plugin: &str) -> ! {
     // Bytes, não String: um caractere inválido não pode descartar o evento inteiro.
     let mut bytes = Vec::new();

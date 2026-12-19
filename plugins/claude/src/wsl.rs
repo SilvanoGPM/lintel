@@ -106,7 +106,7 @@ pub fn scan_running() -> Vec<Scan> {
     running().iter().filter_map(|d| scan(d)).collect()
 }
 
-/// O caminho do Windows (`C:\...\dynamic-island.exe`) visto de dentro da distro.
+/// O caminho do Windows (`C:\...\lintel.exe`) visto de dentro da distro.
 pub fn linux_path(distro: &str, windows: &str) -> Option<String> {
     let out = run(&["-d", distro, "-e", "wslpath", "-u", windows])?;
     let path = String::from_utf8_lossy(&out).trim().to_string();

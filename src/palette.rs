@@ -295,7 +295,7 @@ fn core_items() -> Vec<Item> {
         Item::new("core:restart-plugins", "Reiniciar plugins", "Ilha", "E72C", Act::Core("restart-plugins")).kw(&["recarregar", "reload"]),
         Item::new("core:pin", "Fixar ou soltar a ilha (sempre visível)", "Ilha", "E718", Act::Core("pin")).kw(&["fixar", "soltar", "pin", "sempre visível", "travar"]),
         Item::new("core:autostart", "Iniciar com o Windows: ligar ou desligar", "Ilha", "E7E8", Act::Core("autostart")).kw(&["startup", "inicialização"]),
-        Item::new("core:quit", "Sair da Dynamic Island", "Ilha", "E8BB", Act::Core("quit")).kw(&["fechar", "encerrar", "quit"]).confirm(),
+        Item::new("core:quit", "Sair do Lintel", "Ilha", "E8BB", Act::Core("quit")).kw(&["fechar", "encerrar", "quit"]).confirm(),
     ];
     for (page, title, keywords) in crate::settings::search_entries() {
         let id = format!("core:settings:{page}");
@@ -1160,7 +1160,7 @@ fn create() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
             class,
-            w!("Paleta · Dynamic Island"),
+            w!("Paleta · Lintel"),
             WS_POPUP,
             cx - w / 2,
             top,
@@ -2615,11 +2615,11 @@ mod tests {
         assert_eq!(items[0].title, "Inserir TODO rápido");
         assert!(matches!(&items[0].act, super::Act::PluginArg { text, choice: None, .. } if text.is_empty()));
         // Com texto e destinos: uma linha por banco, na ordem (o padrão primeiro).
-        arg.choices = vec![("geral".into(), "To-dos".into()), ("dev".into(), "Dev Dynamic Island".into())];
+        arg.choices = vec![("geral".into(), "To-dos".into()), ("dev".into(), "Dev Lintel".into())];
         let items = arg.items(" pagar conta ");
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].title, "pagar conta");
-        assert_eq!(items[1].subtitle, "Inserir TODO rápido em Dev Dynamic Island");
+        assert_eq!(items[1].subtitle, "Inserir TODO rápido em Dev Lintel");
         assert!(items.iter().all(|i| i.dynamic));
         assert!(matches!(&items[1].act, super::Act::PluginArg { text, choice: Some(c), .. } if text == "pagar conta" && c == "dev"));
     }

@@ -1,4 +1,4 @@
-//! Preferências do usuário, salvas em `%APPDATA%\dynamic-island\config.toml`.
+//! Preferências do usuário, salvas em `%APPDATA%\Lintel\config.toml`.
 //!
 //! O arquivo usa um subconjunto simples de TOML (`chave = valor`, com strings, números e
 //! booleanos) e pode ser editado à mão. Cada chave é lida isoladamente: uma linha inválida
@@ -297,14 +297,47 @@ pub const COMPACT_MAX_RANGE: (u32, u32) = (248, 1400);
 pub const EXPANDED_WIDTH_RANGE: (u32, u32) = (380, 900);
 pub const OPACITY_RANGE: (f32, f32) = (0.4, 1.0);
 
+/// Pasta de dados em `%APPDATA%`.
+const DATA_DIR: &str = "Lintel";
+/// Pasta de dados de antes do nome Lintel.
+const LEGACY_DATA_DIR: &str = "dynamic-island";
+
+/// Muda `legacy` para `dir` quando só a antiga existe. `Ok(true)` = mudou.
+fn migrate_dir(legacy: &std::path::Path, dir: &std::path::Path) -> std::io::Result<bool> {
+    if dir.exists() || !legacy.is_dir() {
+        return Ok(false);
+    }
+    std::fs::rename(legacy, dir)?;
+    Ok(true)
+}
+
 impl Config {
     /// Arquivo de configurações.
     pub fn path() -> Option<PathBuf> {
         if let Some(custom) = std::env::var_os("ISLAND_CONFIG") {
             return Some(PathBuf::from(custom));
         }
-        let appdata = std::env::var_os("APPDATA")?;
-        Some(PathBuf::from(appdata).join("dynamic-island").join("config.toml"))
+        let appdata = PathBuf::from(std::env::var_os("APPDATA")?);
+        let dir = appdata.join(DATA_DIR);
+        let legacy = appdata.join(LEGACY_DATA_DIR);
+        // Se a mudança de pasta não deu certo (ver `migrate_data_dir`), segue com a antiga.
+        let dir = if !dir.exists() && legacy.exists() { legacy } else { dir };
+        Some(dir.join("config.toml"))
+    }
+
+    /// Antes do nome Lintel os dados ficavam em `%APPDATA%\dynamic-island`: na primeira vez,
+    /// a pasta muda de nome (config, temas, plugins instalados, dados e históricos vão juntos).
+    /// Roda no começo, antes de qualquer leitura. Com `ISLAND_CONFIG` não faz nada.
+    pub fn migrate_data_dir() {
+        if std::env::var_os("ISLAND_CONFIG").is_some() {
+            return;
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let appdata = PathBuf::from(appdata);
+            if let Err(e) = migrate_dir(&appdata.join(LEGACY_DATA_DIR), &appdata.join(DATA_DIR)) {
+                eprintln!("não deu para mudar a pasta de dados para {DATA_DIR}: {e}");
+            }
+        }
     }
 
     /// Pasta de dados (plugins instalados, configurações dos plugins, logs): a mesma do
@@ -312,7 +345,7 @@ impl Config {
     pub fn data_dir() -> PathBuf {
         Self::path()
             .and_then(|p| p.parent().map(PathBuf::from))
-            .unwrap_or_else(|| std::env::temp_dir().join("dynamic-island"))
+            .unwrap_or_else(|| std::env::temp_dir().join(DATA_DIR))
     }
 
     pub fn plugin_enabled(&self, id: &str) -> bool {
@@ -419,7 +452,7 @@ impl Config {
         };
         let q = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
         let lines = [
-            "# Dynamic Island: configurações. Pode editar à mão; o app reescreve este arquivo".to_string(),
+            "# Lintel: configurações. Pode editar à mão; o app reescreve este arquivo".to_string(),
             "# quando algo muda na tela de configurações.".to_string(),
             String::new(),
             "# Atalho (\"\" = nenhum). Ex.: \"Win+Backspace\", \"Ctrl+Alt+I\".".to_string(),
@@ -576,6 +609,26 @@ fn parse_lines(text: &str) -> Vec<(String, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muda_a_pasta_de_dados_antiga() {
+        let base = std::env::temp_dir().join(format!("lintel-migra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (legacy, dir) = (base.join(LEGACY_DATA_DIR), base.join(DATA_DIR));
+        // Nenhuma das duas: nada a fazer.
+        assert!(!migrate_dir(&legacy, &dir).unwrap());
+        std::fs::create_dir_all(legacy.join("themes")).unwrap();
+        std::fs::write(legacy.join("config.toml"), "theme = \"nord\"").unwrap();
+        assert!(migrate_dir(&legacy, &dir).unwrap());
+        assert!(!legacy.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("config.toml")).unwrap(), "theme = \"nord\"");
+        assert!(dir.join("themes").is_dir());
+        // A nova já existe: a antiga (se voltar a aparecer) fica onde está.
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert!(!migrate_dir(&legacy, &dir).unwrap());
+        assert!(legacy.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn win_sozinha() {

@@ -2,7 +2,7 @@
 name = "island-timer"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de timer, pomodoro e cronômetro da Dynamic Island"
+description = "Plugin de timer, pomodoro e cronômetro do Lintel"
 
 [dependencies]
 island-sdk = { workspace = true }

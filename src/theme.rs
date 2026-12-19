@@ -3,7 +3,7 @@
 //!
 //! - **Prontos**: compilados aqui, só leitura (Escuro, Claro, Dracula, Monokai…). O Escuro
 //!   reproduz o visual de sempre.
-//! - **Do usuário**: `%APPDATA%\dynamic-island\themes\<slug>.json`, no mesmo formato de
+//! - **Do usuário**: `%APPDATA%\Lintel\themes\<slug>.json`, no mesmo formato de
 //!   importar/exportar. Editar um tema pronto cria uma cópia do usuário.
 //! - O tema ativo fica num `thread_local` (tudo que desenha roda na thread de UI).
 //!
@@ -445,7 +445,7 @@ impl Theme {
         let value: Value = serde_json::from_str(text).map_err(|e| format!("não é um JSON válido ({e})"))?;
         let Value::Object(obj) = value else { return Err("o arquivo não descreve um tema".into()) };
         if let Some(format) = obj.get("format").and_then(Value::as_str) {
-            if format != FORMAT {
+            if format != FORMAT && format != LEGACY_FORMAT {
                 return Err(format!("formato desconhecido: {format}"));
             }
         }
@@ -500,7 +500,9 @@ impl Theme {
     }
 }
 
-const FORMAT: &str = "dynamic-island-theme";
+const FORMAT: &str = "lintel-theme";
+/// Formato dos arquivos de antes do nome Lintel (ainda importados).
+const LEGACY_FORMAT: &str = "dynamic-island-theme";
 
 /// Cores de sistema que os plugins costumam mandar, por papel (índice em `COLOR_FIELDS`).
 const SEMANTIC: &[(usize, &[Rgba])] = &[
@@ -864,6 +866,8 @@ mod tests {
         assert!(Theme::from_json("{\"a\": 1}").is_err());
         assert!(Theme::from_json("isso não é json").is_err());
         assert!(Theme::from_json(r#"{"format": "outro", "name": "x"}"#).is_err());
+        // Arquivos de antes do nome Lintel continuam entrando.
+        assert_eq!(Theme::from_json(r#"{"format": "dynamic-island-theme", "name": "Antigo"}"#).unwrap().name, "Antigo");
     }
 
     #[test]
@@ -882,7 +886,7 @@ mod tests {
         let t = preset("github-light").unwrap();
         // Branco vira o texto (escuro); preto vira o fundo.
         assert_eq!(t.adapt(Rgba::rgb(255, 255, 255)), t.colors.text);
-        assert_eq!(t.adapt(Rgba::new(255, 255, 255, 0x80)), t.colors.text.with_alpha(0x80 as f32 / 255.0));
+        assert_eq!(t.adapt(Rgba::new(255, 255, 255, 0x80)), Rgba { a: 0x80, ..t.colors.text });
         assert_eq!(t.adapt(Rgba::rgb(0, 0, 0)), t.colors.background);
         // Verde de sistema vira o verde do tema; cor de marca fica.
         assert_eq!(t.adapt(Rgba::rgb(0x30, 0xD1, 0x58)), t.colors.green);

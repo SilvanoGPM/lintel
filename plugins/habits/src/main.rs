@@ -1,4 +1,4 @@
-//! Plugin "Hábitos" da Dynamic Island.
+//! Plugin "Hábitos" do Lintel.
 //!
 //! - **Lembretes na ilha:** no horário de cada lembrete (vários por hábito, cada um com o seu
 //!   som), a ilha desce com o hábito e os botões Feito/+1, Adiar e Não vou fazer.

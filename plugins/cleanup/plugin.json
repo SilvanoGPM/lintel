@@ -3,7 +3,7 @@
   "name": "Limpeza",
   "description": "Mostra o que ocupa espaço no disco (pastas, extensões e maiores arquivos, como o WizTree) e limpa temporários do Windows, node_modules/builds de projetos parados e Docker/WSL. Na paleta: \"Espaço em disco\" e \"Limpeza\".",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-cleanup.exe",
   "icon": "EA99",
   "logo": "logo.svg",

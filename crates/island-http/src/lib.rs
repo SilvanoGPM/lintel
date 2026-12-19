@@ -108,7 +108,7 @@ pub fn send(req: &Request) -> Option<Response> {
     let u = parse(req.url)?;
     unsafe {
         let session = Handle(WinHttpOpen(
-            &HSTRING::from("Mozilla/5.0 (Windows NT 10.0; Win64; x64) DynamicIsland/1.0"),
+            &HSTRING::from("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Lintel/1.0"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),

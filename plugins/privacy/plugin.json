@@ -3,7 +3,7 @@
   "name": "Câmera e microfone",
   "description": "Pontinho na ilha compacta enquanto algum app usa a câmera (verde) ou o microfone (laranja), como no iPhone.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-privacy.exe",
   "icon": "E714",
   "logo": "logo.svg",

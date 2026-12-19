@@ -254,12 +254,12 @@ mod tests {
     fn uris() {
         let d = distros();
         assert_eq!(
-            from_uri("file:///c%3A/Users/silva/Documents/projects/mini-erp", &d),
-            Some(Location::Windows(r"c:\Users\silva\Documents\projects\mini-erp".into()))
+            from_uri("file:///c%3A/Users/ana/Documents/projects/loja", &d),
+            Some(Location::Windows(r"c:\Users\ana\Documents\projects\loja".into()))
         );
         assert_eq!(
-            from_uri("vscode-remote://wsl%2Bubuntu/home/silvagpm/projects/egglang", &d),
-            Some(Location::Wsl { distro: "Ubuntu".into(), path: "/home/silvagpm/projects/egglang".into() })
+            from_uri("vscode-remote://wsl%2Bubuntu/home/ana/projects/api", &d),
+            Some(Location::Wsl { distro: "Ubuntu".into(), path: "/home/ana/projects/api".into() })
         );
         assert_eq!(
             from_uri("file://wsl.localhost/Ubuntu/home/me/app", &d),

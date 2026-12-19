@@ -114,7 +114,7 @@ const STOPS: &[&str] = &[
     "cmd", "powershell", "pwsh", "bash", "sh", "zsh", "fish", "dash", "tmux", "screen", "wsl", "wslhost", "wslrelay",
     "windowsterminal", "openconsole", "conhost", "explorer", "services", "svchost", "wininit", "init", "systemd", "sshd",
     "login", "sudo", "su", "code", "cursor", "zed", "idea64", "webstorm64", "pycharm64", "goland64", "rider64", "clion64",
-    "rustrover64", "studio64", "devenv", "sublime_text", "windsurf", "dynamic-island",
+    "rustrover64", "studio64", "devenv", "sublime_text", "windsurf", "lintel", "dynamic-island",
 ];
 
 /// Shells que um runtime cria no meio do caminho (`npm` roda scripts por um shell).
@@ -129,7 +129,7 @@ const EDITORS: &[&str] = &[
 const PROTECTED: &[&str] = &[
     "system", "registry", "smss", "csrss", "wininit", "winlogon", "services", "lsass", "svchost", "spoolsv", "dwm",
     "explorer", "com.docker.backend", "com.docker.build", "com.docker.service", "docker desktop", "wslrelay", "wslhost",
-    "wslservice", "vmmem", "vmcompute", "dynamic-island", "init", "systemd",
+    "wslservice", "vmmem", "vmcompute", "lintel", "dynamic-island", "init", "systemd",
 ];
 
 /// Pedaços de caminho de processos que são do editor (servidores remotos, extensões).

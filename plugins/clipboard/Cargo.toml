@@ -2,7 +2,7 @@
 name = "island-clipboard"
 version = "1.1.0"
 edition = "2021"
-description = "Plugin de histórico da área de transferência da Dynamic Island"
+description = "Plugin de histórico da área de transferência do Lintel"
 
 [dependencies]
 island-sdk = { workspace = true }

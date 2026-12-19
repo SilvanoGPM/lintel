@@ -2,7 +2,7 @@
 name = "island-privacy"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de câmera e microfone em uso da Dynamic Island"
+description = "Plugin de câmera e microfone em uso do Lintel"
 
 [dependencies]
 island-sdk = { workspace = true }

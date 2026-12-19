@@ -2,7 +2,7 @@
 name = "island-dev"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de desenvolvimento da Dynamic Island: projeto em foco, git, techs e portas/processos"
+description = "Plugin de desenvolvimento do Lintel: projeto em foco, git, techs e portas/processos"
 
 [dependencies]
 island-sdk = { workspace = true }

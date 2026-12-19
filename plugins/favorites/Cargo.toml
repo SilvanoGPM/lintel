@@ -2,7 +2,7 @@
 name = "island-favorites"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de pastas favoritas da Dynamic Island (Windows e WSL; Explorer, VS Code, Zed, Cursor, Terminal)"
+description = "Plugin de pastas favoritas do Lintel (Windows e WSL; Explorer, VS Code, Zed, Cursor, Terminal)"
 
 [dependencies]
 island-sdk = { workspace = true }

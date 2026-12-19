@@ -2,7 +2,7 @@
 name = "island-habits"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de hábitos da Dynamic Island: lembretes na ilha, janela \"Hoje\" e painel com gráficos"
+description = "Plugin de hábitos do Lintel: lembretes na ilha, janela \"Hoje\" e painel com gráficos"
 
 [dependencies]
 island-sdk = { workspace = true }

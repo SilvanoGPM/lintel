@@ -50,7 +50,7 @@ const NEUTRAL_CLASSES: &[&str] = &[
     "ForegroundStaging", "LauncherTipWnd", "#32768",
 ];
 const NEUTRAL_EXES: &[&str] = &[
-    "dynamic-island", "island-dev", "startmenuexperiencehost", "searchhost", "searchapp", "shellexperiencehost",
+    "lintel", "dynamic-island", "island-dev", "startmenuexperiencehost", "searchhost", "searchapp", "shellexperiencehost",
     "textinputhost", "lockapp", "shellhost", "widgets", "systemsettingsbroker",
 ];
 const TERMINAL_EXES: &[&str] = &[

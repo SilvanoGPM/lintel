@@ -2,7 +2,7 @@
 name = "island-media"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de mídia da Dynamic Island (GlobalSystemMediaTransportControls)"
+description = "Plugin de mídia do Lintel (GlobalSystemMediaTransportControls)"
 
 [dependencies]
 island-sdk = { workspace = true }

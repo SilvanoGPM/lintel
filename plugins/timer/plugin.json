@@ -3,7 +3,7 @@
   "name": "Timer",
   "description": "Timer, pomodoro e cronômetro vivendo na ilha compacta, com controles na expandida e na paleta.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-timer.exe",
   "icon": "E916",
   "logo": "logo.svg",

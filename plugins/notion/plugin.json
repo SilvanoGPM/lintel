@@ -3,7 +3,7 @@
   "name": "Notion",
   "description": "Lembretes de um banco do Notion (a ilha avisa quando a data chega e conta os que você ainda não viu) e “Inserir TODO rápido” pela paleta.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-notion.exe",
   "icon": "E8F1",
   "logo": "logo.svg",

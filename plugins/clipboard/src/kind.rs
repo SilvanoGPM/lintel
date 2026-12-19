@@ -655,9 +655,9 @@ mod tests {
         assert!(d.contains(&("Decimal com ponto", "1234.5".into())));
         assert!(d.contains(&("Formato americano", "1,234.5".into())));
 
-        let p = values("C:\\Users\\silva\\Meus Docs");
-        assert!(p.contains(&("Caminho do WSL", "/mnt/c/Users/silva/Meus Docs".into())));
-        assert!(p.contains(&("URL de arquivo", "file:///C:/Users/silva/Meus%20Docs".into())));
+        let p = values("C:\\Users\\ana\\Meus Docs");
+        assert!(p.contains(&("Caminho do WSL", "/mnt/c/Users/ana/Meus Docs".into())));
+        assert!(p.contains(&("URL de arquivo", "file:///C:/Users/ana/Meus%20Docs".into())));
         assert!(values("/mnt/d/proj/a").contains(&("Windows", "D:\\proj\\a".into())));
         assert!(values("\\\\wsl$\\Ubuntu\\home\\x").contains(&("Caminho no Linux", "/home/x".into())));
 
@@ -711,8 +711,8 @@ mod tests {
         assert_eq!(tag("fulano@exemplo.com.br"), "E-mail");
         assert_eq!(tag("https://github.com/x"), "Link");
         assert_eq!(tag("www.google.com"), "Link");
-        assert_eq!(tag(r"C:\Users\silva\Documents"), "Caminho");
-        assert_eq!(tag("/home/silva/projeto"), "Caminho");
+        assert_eq!(tag(r"C:\Users\ana\Documents"), "Caminho");
+        assert_eq!(tag("/home/ana/projeto"), "Caminho");
         assert_eq!(tag(r"\\servidor\pasta"), "Caminho");
         assert_eq!(tag("+55 (11) 91234-5678"), "Telefone");
         assert_eq!(tag("1234-5678"), "Telefone");

@@ -1238,7 +1238,7 @@ fn create(page: Page) -> Result<()> {
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,
-            w!("Configurações · Dynamic Island"),
+            w!("Configurações · Lintel"),
             style,
             x,
             y,
@@ -1580,7 +1580,7 @@ impl Settings {
 
         // Barra lateral: um pouco mais escura que o conteúdo.
         p.fill(rect(0.0, 0.0, SIDEBAR_W, CLIENT_H), 0.0, rgba(0, 0, 0, 0.12));
-        p.text(&self.fonts.brand, "Dynamic Island", rect(26.0, 26.0, 190.0, 22.0), white(1.0));
+        p.text(&self.fonts.brand, "Lintel", rect(26.0, 26.0, 190.0, 22.0), white(1.0));
         p.text(&self.fonts.caption, "Configurações", rect(26.0, 48.0, 190.0, 18.0), white(0.6));
 
         let selected = self.anim(KEY_NAV, self.page.index() as f32, dt);
@@ -2244,7 +2244,7 @@ impl Settings {
             Page::General => vec![
                 row(Field::Autostart, "Iniciar com o Windows", "Abre a ilha automaticamente quando você entra no Windows.", Control::Toggle(self.autostart)),
                 row(Field::HideFullscreen, "Esconder em tela cheia", "Some durante vídeos, jogos e apresentações em tela cheia.", Control::Toggle(c.hide_in_fullscreen)),
-                row(Field::OpenFolder, "Arquivo de configurações", "%APPDATA%\\dynamic-island\\config.toml — dá para editar à mão.", Control::Button("\u{E838} Abrir pasta".into())),
+                row(Field::OpenFolder, "Arquivo de configurações", "%APPDATA%\\Lintel\\config.toml — dá para editar à mão.", Control::Button("\u{E838} Abrir pasta".into())),
                 row(Field::Reset, "Restaurar padrões", "Volta todas as opções ao padrão (exceto iniciar com o Windows).", Control::Button("\u{E777} Restaurar".into())),
             ],
             Page::Reveal => {

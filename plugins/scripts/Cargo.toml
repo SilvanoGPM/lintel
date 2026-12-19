@@ -2,7 +2,7 @@
 name = "island-scripts"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de scripts da Dynamic Island (.bat, .cmd, .ps1, .exe)"
+description = "Plugin de scripts do Lintel (.bat, .cmd, .ps1, .exe)"
 
 [dependencies]
 island-sdk = { workspace = true }

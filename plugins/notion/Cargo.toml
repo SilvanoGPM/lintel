@@ -2,7 +2,7 @@
 name = "island-notion"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin do Notion da Dynamic Island (lembretes de um banco e TODO rápido pela paleta)"
+description = "Plugin do Notion do Lintel (lembretes de um banco e TODO rápido pela paleta)"
 
 [dependencies]
 island-sdk = { workspace = true }

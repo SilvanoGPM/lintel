@@ -2,7 +2,7 @@
 name = "island-ui"
 version = "0.1.0"
 edition = "2021"
-description = "Peças de interface nativa compartilhadas entre a Dynamic Island e os plugins com janela própria"
+description = "Peças de interface nativa compartilhadas entre o Lintel e os plugins com janela própria"
 
 [dependencies]
 windows = { version = "0.61", features = [

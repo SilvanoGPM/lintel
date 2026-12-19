@@ -2,7 +2,7 @@
 name = "island-claude"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin do Claude Code para a Dynamic Island (avisos via hooks, sessões e processos)"
+description = "Plugin do Claude Code para o Lintel (avisos via hooks, sessões e processos)"
 
 [dependencies]
 island-sdk = { workspace = true }

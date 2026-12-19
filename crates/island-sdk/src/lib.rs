@@ -1,11 +1,11 @@
-//! SDK dos plugins da Dynamic Island.
+//! SDK dos plugins do Lintel.
 //!
 //! A ilha é um "microkernel": desenha o notch, a paleta de comandos e as configurações, e
 //! delega todo o conteúdo a plugins. Um plugin é um processo separado (qualquer linguagem)
 //! que conversa com a ilha por JSON, uma mensagem por linha:
 //!
 //! - **ilha → plugin** (stdin): [`HostMsg`] — inicialização, configurações, ações (cliques,
-//!   comandos da paleta), estado da ilha e mensagens externas (`dynamic-island.exe --send`).
+//!   comandos da paleta), estado da ilha e mensagens externas (`lintel.exe --send`).
 //! - **plugin → ilha** (stdout): [`PluginMsg`] — a interface declarativa ([`View`]), os
 //!   comandos da paleta, alertas e o próprio status.
 //!
@@ -42,7 +42,7 @@ pub struct Manifest {
     #[serde(default)]
     pub author: String,
     /// Executável (relativo à pasta do manifesto ou, para plugins que vêm com a ilha, à
-    /// pasta do `dynamic-island.exe`).
+    /// pasta do `lintel.exe`).
     pub main: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -261,9 +261,9 @@ pub enum HostMsg {
         api: u32,
         plugin_id: String,
         settings: Value,
-        /// Caminho do `dynamic-island.exe` (ex.: para instalar hooks que chamam `--send`).
+        /// Caminho do `lintel.exe` (ex.: para instalar hooks que chamam `--send`).
         host_exe: String,
-        /// Pasta de dados da ilha (`%APPDATA%\dynamic-island`).
+        /// Pasta de dados da ilha (`%APPDATA%\Lintel`).
         data_dir: String,
     },
     /// As configurações do plugin mudaram (objeto completo).
@@ -279,7 +279,7 @@ pub enum HostMsg {
     },
     /// Clique na ilha compacta com a opção "tocar/pausar" (vai ao plugin com `primary`).
     Primary,
-    /// Mensagem de fora (`dynamic-island.exe --send <plugin>` com JSON no stdin).
+    /// Mensagem de fora (`lintel.exe --send <plugin>` com JSON no stdin).
     External { data: Value },
     /// A paleta de comandos abriu (`open: true`) ou fechou. Para plugins com comandos que
     /// envelhecem (ex.: portas em uso) atualizarem a lista só enquanto ela está à vista.

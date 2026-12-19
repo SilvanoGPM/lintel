@@ -2,7 +2,7 @@
 //! uma tarefa, e mostra as sessões e os processos `claude` ativos.
 //!
 //! Os avisos chegam pelos hooks do Claude Code: cada evento roda
-//! `dynamic-island.exe --send claude`, que repassa o JSON do hook (mais o PID do `claude` e a
+//! `lintel.exe --send claude`, que repassa o JSON do hook (mais o PID do `claude` e a
 //! janela do terminal dele) a este plugin. "Instalar" acrescenta esses hooks ao
 //! `settings.json` do Claude Code (com backup) sem mexer no resto do arquivo, no Windows e
 //! nas distros do WSL que têm o Claude Code (lá o hook chama o `.exe` da ilha pelo interop e
@@ -710,7 +710,7 @@ fn wsl_hook_command(exe: &str, distro: &str) -> String {
 }
 
 fn is_ours(hook: &Value) -> bool {
-    hook.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(MARK) && c.contains("dynamic-island"))
+    hook.get("command").and_then(Value::as_str).is_some_and(|c| c.contains(MARK) && (c.contains("lintel") || c.contains("dynamic-island")))
 }
 
 fn read_settings(path: &Path) -> Result<Map<String, Value>, String> {
@@ -891,7 +891,29 @@ fn info_alert(title: &str, body: &str, ok: bool) -> Alert {
     }
 }
 
+/// `island-claude.exe --uninstall-hooks [<settings_path>]`: tira os hooks do Lintel do
+/// Windows e das distros do WSL, sem precisar do Lintel rodando (desinstaladores). Sai com 0
+/// mesmo se algo falhar: a desinstalação continua de qualquer jeito.
+fn uninstall_hooks_cli(args: &[String]) {
+    let custom = args.iter().skip_while(|a| *a != "--uninstall-hooks").nth(1).cloned().unwrap_or_default();
+    let cfg = Settings::from(&serde_json::json!({ "settings_path": custom }));
+    match uninstall(&cfg) {
+        Ok(n) => println!("Windows: {n} hook(s) removido(s)"),
+        Err(e) => println!("Windows: {e}"),
+    }
+    let (removed, errors) = uninstall_wsl();
+    println!("WSL: {removed} hook(s) removido(s)");
+    for e in errors {
+        println!("WSL: {e}");
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--uninstall-hooks") {
+        uninstall_hooks_cli(&args);
+        return;
+    }
     run::<Custom>(|ctx: Ctx, rx, tx| {
         let mut app = App::default();
         let publish = |ctx: &Ctx, app: &App| {
@@ -1062,7 +1084,19 @@ fn main() {
 mod tests {
     use super::*;
 
-    const EXE: &str = r"C:\Users\x\dev\dynamic-island.exe";
+    const EXE: &str = r"C:\Users\x\dev\lintel.exe";
+
+    #[test]
+    fn install_replaces_hooks_from_the_old_name() {
+        let mut map: Map<String, Value> = serde_json::from_str(
+            r#"{ "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "C:/x/dynamic-island.exe --send claude" } ] } ] } }"#,
+        )
+        .unwrap();
+        install_hooks(&mut map, &hook_command(EXE));
+        let stop = map["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 1);
+        assert_eq!(stop[0]["hooks"][0]["command"], "C:/Users/x/dev/lintel.exe --send claude");
+    }
 
     #[test]
     fn install_keeps_other_hooks_and_keys() {
@@ -1077,7 +1111,7 @@ mod tests {
         let stop = map["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
         assert_eq!(stop[0]["hooks"][0]["command"], "echo hi");
-        assert_eq!(stop[1]["hooks"][0]["command"], "C:/Users/x/dev/dynamic-island.exe --send claude");
+        assert_eq!(stop[1]["hooks"][0]["command"], "C:/Users/x/dev/lintel.exe --send claude");
         for event in HOOK_EVENTS {
             assert_eq!(map["hooks"][*event].as_array().unwrap().iter().filter(|g| is_ours(&g["hooks"][0])).count(), 1);
         }
@@ -1109,14 +1143,14 @@ mod tests {
         app.prune();
         assert!(app.sessions.is_empty());
         // Hook do WSL: aspas para o sh e a marca da ilha.
-        let cmd = wsl_hook_command("/mnt/c/Users/x/dynamic-island.exe", "Ubuntu");
-        assert!(cmd.ends_with("'/mnt/c/Users/x/dynamic-island.exe' --send claude --wsl-pid=$p --wsl-distro='Ubuntu'"));
+        let cmd = wsl_hook_command("/mnt/c/Users/x/lintel.exe", "Ubuntu");
+        assert!(cmd.ends_with("'/mnt/c/Users/x/lintel.exe' --send claude --wsl-pid=$p --wsl-distro='Ubuntu'"));
         assert!(is_ours(&json!({ "command": cmd })));
     }
 
     #[test]
     fn quotes_paths_with_spaces() {
-        assert_eq!(hook_command(r"C:\Program Files\Island\dynamic-island.exe"), "\"C:/Program Files/Island/dynamic-island.exe\" --send claude");
+        assert_eq!(hook_command(r"C:\Program Files\Lintel\lintel.exe"), "\"C:/Program Files/Lintel/lintel.exe\" --send claude");
     }
 
     #[test]

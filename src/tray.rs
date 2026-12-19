@@ -42,7 +42,7 @@ const CMD_SETTINGS: u32 = 4;
 const CMD_PALETTE: u32 = 5;
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const RUN_VALUE: PCWSTR = w!("DynamicIsland");
+const RUN_VALUE: PCWSTR = w!("Lintel");
 const PERSONALIZE_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
 struct TrayState {
@@ -88,7 +88,7 @@ impl Tray {
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW,
                 class_name,
-                w!("Dynamic Island"),
+                w!("Lintel"),
                 WS_POPUP,
                 0,
                 0,
@@ -162,7 +162,7 @@ fn set_icon(hwnd: HWND, message: windows::Win32::UI::Shell::NOTIFY_ICON_MESSAGE)
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     data.uCallbackMessage = WM_TRAY_CALLBACK;
     data.hIcon = icon;
-    let tip: Vec<u16> = "Dynamic Island".encode_utf16().collect();
+    let tip: Vec<u16> = "Lintel".encode_utf16().collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
     unsafe {
         // Pode falhar se o Explorer ainda não subiu; o TaskbarCreated tenta de novo.

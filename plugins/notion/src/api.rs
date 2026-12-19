@@ -233,16 +233,38 @@ pub fn create_page(token: &str, source: &str, properties: Value) -> ApiResult<St
 /// Nome da credencial. A ilha de teste (`ISLAND_INSTANCE`) usa outra: nunca enxerga o token
 /// da ilha de verdade.
 fn target() -> String {
+    target_named("lintel")
+}
+
+/// Nome de antes do Lintel: o token salvo com ele passa para o nome novo na primeira leitura.
+fn legacy_target() -> String {
+    target_named("dynamic-island")
+}
+
+fn target_named(app: &str) -> String {
     match std::env::var("ISLAND_INSTANCE").ok().filter(|s| !s.trim().is_empty() && s != "default") {
-        Some(instance) => format!("dynamic-island:notion:{instance}"),
-        None => "dynamic-island:notion".into(),
+        Some(instance) => format!("{app}:notion:{instance}"),
+        None => format!("{app}:notion"),
     }
 }
 
 pub fn load_token() -> Option<String> {
+    if let Some(token) = read_token(&target()) {
+        return Some(token);
+    }
+    let token = read_token(&legacy_target())?;
+    if save_token(&token) {
+        unsafe {
+            let _ = CredDeleteW(&HSTRING::from(legacy_target()), CRED_TYPE_GENERIC, None);
+        }
+    }
+    Some(token)
+}
+
+fn read_token(target: &str) -> Option<String> {
     unsafe {
         let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
-        CredReadW(&HSTRING::from(target()), CRED_TYPE_GENERIC, None, &mut cred).ok()?;
+        CredReadW(&HSTRING::from(target), CRED_TYPE_GENERIC, None, &mut cred).ok()?;
         let c = &*cred;
         let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize);
         let token = String::from_utf8(blob.to_vec()).ok();
@@ -277,6 +299,7 @@ pub fn save_token(token: &str) -> bool {
 pub fn delete_token() {
     unsafe {
         let _ = CredDeleteW(&HSTRING::from(target()), CRED_TYPE_GENERIC, None);
+        let _ = CredDeleteW(&HSTRING::from(legacy_target()), CRED_TYPE_GENERIC, None);
     }
 }
 

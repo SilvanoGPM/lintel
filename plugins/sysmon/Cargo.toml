@@ -2,7 +2,7 @@
 name = "island-sysmon"
 version = "1.0.0"
 edition = "2021"
-description = "Plugin de recursos do sistema da Dynamic Island (CPU, RAM, GPU, rede, disco, bateria)"
+description = "Plugin de recursos do sistema do Lintel (CPU, RAM, GPU, rede, disco, bateria)"
 
 [dependencies]
 island-sdk = { workspace = true }

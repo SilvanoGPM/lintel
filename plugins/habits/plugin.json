@@ -3,7 +3,7 @@
   "name": "Hábitos",
   "description": "Seus hábitos com lembretes na ilha (feito, adiar ou dizer por que não fez), a lista do dia ao começar o dia e um painel com gráficos do que você está seguindo e do que está falhando. Na paleta: \"Hábitos de hoje\", \"Painel de hábitos\" e \"Novo hábito\".",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-habits.exe",
   "icon": "E73E",
   "logo": "logo.svg",

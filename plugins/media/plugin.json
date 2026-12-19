@@ -3,7 +3,7 @@
   "name": "Mídia",
   "description": "O que está tocando (Spotify, navegadores e players do Windows), com capa, progresso e controles.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-media.exe",
   "icon": "E8D6",
   "logo": "logo.svg",

@@ -3,7 +3,7 @@
   "name": "Desenvolvimento",
   "description": "Acompanha o projeto em foco (VS Code, Cursor, Zed ou Explorer; Windows e WSL): techs, branch e estado do git na ilha, e as portas/processos do projeto. Na paleta, \"Portas e processos\" lista tudo o que está escutando, para encerrar e liberar uma porta.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-dev.exe",
   "icon": "E943",
   "logo": "logo.svg",

@@ -3,7 +3,7 @@
   "name": "Scripts",
   "description": "Roda seus scripts (.bat, .cmd, .ps1, .exe) pela paleta de comandos ou por botões na ilha.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-scripts.exe",
   "icon": "E756",
   "logo": "logo.svg",

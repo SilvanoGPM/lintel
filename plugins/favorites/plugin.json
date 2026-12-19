@@ -3,7 +3,7 @@
   "name": "Favoritos",
   "description": "Pastas favoritas do Windows e do WSL (no Explorer, VS Code, Zed, Cursor ou Terminal) e links, como os favoritos do navegador.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-favorites.exe",
   "icon": "E734",
   "logo": "logo.svg",

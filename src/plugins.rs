@@ -1,7 +1,7 @@
 //! Host de plugins: descobre, inicia e conversa com os plugins (processos separados).
 //!
 //! - Plugins que vêm com a ilha: manifestos embutidos aqui; o executável fica ao lado do
-//!   `dynamic-island.exe`.
+//!   `lintel.exe`.
 //! - Plugins instalados pelo usuário: `<dados>\plugins\<id>\plugin.json`.
 //!
 //! Cada plugin roda com stdin/stdout ligados à ilha (JSON por linha) e stderr num log em
@@ -758,7 +758,7 @@ impl Host {
             return Err("Escolha um .zip, um plugin.json ou a pasta do plugin.".into());
         }
         let temp = std::env::temp_dir().join(format!(
-            "dynamic-island-install-{}-{}",
+            "lintel-install-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
         ));

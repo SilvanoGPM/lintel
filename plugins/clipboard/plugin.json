@@ -3,7 +3,7 @@
   "name": "Área de transferência",
   "description": "Histórico do que você copiou (textos, cores, números, links e imagens), na paleta: escolha um item para colar de novo.",
   "version": "1.1.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-clipboard.exe",
   "icon": "E77F",
   "logo": "logo.svg",

@@ -3,7 +3,7 @@
   "name": "Recursos do sistema",
   "description": "CPU, memória, GPU, rede, armazenamento e bateria em medidores circulares que mudam de cor conforme enchem.",
   "version": "1.0.0",
-  "author": "Dynamic Island",
+  "author": "Lintel",
   "main": "island-sysmon.exe",
   "icon": "E9D9",
   "logo": "logo.svg",

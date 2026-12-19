@@ -1,7 +1,11 @@
 [package]
-name = "dynamic-island"
+name = "lintel"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
+description = "Uma ilha no topo da tela do Windows"
+repository = "https://github.com/SilvanoGPM/lintel"
+build = "build.rs"
 
 [workspace]
 members = [".", "crates/island-sdk", "crates/island-http", "crates/island-ui", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy", "plugins/dev", "plugins/cleanup", "plugins/habits"]
@@ -72,6 +76,9 @@ windows = { version = "0.61", features = [
 ] }
 
 # Só para o example `fake_player` (player de teste); não entra no binário da ilha.
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 windows = { version = "0.61", features = [
     "Media_Core",
