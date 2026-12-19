@@ -1,0 +1,78 @@
+name: Release
+
+# Publica uma versão ao criar uma tag v<versão> (a mesma do Cargo.toml), ex.:
+#   git tag v0.1.0 && git push origin v0.1.0
+# Rodado à mão (Actions › Release › Run workflow), só gera os pacotes como artefatos, sem publicar.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Compilar e publicar
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Conferir a versão
+        shell: pwsh
+        run: |
+          $cargo = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ('${{ github.ref_type }}' -eq 'tag') {
+            $tag = '${{ github.ref_name }}'.TrimStart('v')
+            if ($tag -ne $cargo) { throw "A tag ($tag) e o Cargo.toml ($cargo) não batem." }
+          }
+          "VERSION=$cargo" >> $env:GITHUB_ENV
+
+      - name: Testar
+        run: cargo test --workspace --release --locked
+
+      - name: Compilar
+        run: cargo build --workspace --release --locked
+
+      - name: Instalar o Inno Setup
+        shell: pwsh
+        run: |
+          # Versão fixa, para o instalador sair sempre igual.
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest $url -OutFile $setup
+          $sig = Get-AuthenticodeSignature $setup
+          if ($sig.Status -ne 'Valid') { throw "Assinatura do Inno Setup inválida: $($sig.Status)" }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$dir" -Wait
+          if (-not (Test-Path "$dir\ISCC.exe")) { throw 'O Inno Setup não foi instalado.' }
+          $dir >> $env:GITHUB_PATH
+
+      - name: Montar os pacotes
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version $env:VERSION
+
+      - name: Guardar os pacotes
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lintel-${{ env.VERSION }}
+          path: dist/*
+
+      - name: Publicar a release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $notes = @"
+          ## Instalar
+
+          - **Instalador:** baixe ``Lintel-Setup-$env:VERSION.exe`` abaixo e rode (não pede administrador).
+          - **PowerShell:** ``irm https://raw.githubusercontent.com/${{ github.repository }}/main/scripts/get.ps1 | iex``
+          - **Portátil:** ``Lintel-$env:VERSION-x64.zip``
+
+          Requer Windows 11 (64 bits).
+          "@
+          gh release create '${{ github.ref_name }}' (Get-ChildItem dist -File).FullName --title "Lintel $env:VERSION" --notes $notes --generate-notes
