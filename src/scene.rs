@@ -116,7 +116,15 @@ struct Leaf {
     key: String,
     kind: NodeKind,
     action: Option<(String, String)>,
+    tooltip: Option<String>,
     r: R,
+}
+
+/// Área com dica (px locais da camada).
+struct Tip {
+    layer: LayerId,
+    r: R,
+    text: String,
 }
 
 struct Hit {
@@ -197,6 +205,7 @@ pub struct Scene {
     expanded_w: f32,
     compact_max: f32,
     hits: Vec<Hit>,
+    tips: Vec<Tip>,
     hovered: Option<String>,
     expanded: bool,
     /// Item com o foco do teclado na expandida: (plugin, ação).
@@ -358,6 +367,7 @@ impl Scene {
             expanded_w: EXPANDED_W,
             compact_max: COMPACT_MAX_W,
             hits: Vec::new(),
+            tips: Vec::new(),
             hovered: None,
             expanded: false,
             focus: None,
@@ -521,15 +531,14 @@ impl Scene {
     fn place(&self, node: &Node, r: R, plugin: &str, layer: char, path: &str, out: &mut Vec<Leaf>) {
         // Linhas/colunas com ação: a área inteira é clicável. Entra ANTES dos filhos: o clique
         // procura do último para o primeiro, então um botão dentro da linha ganha da linha.
-        if matches!(node.kind, NodeKind::Row { .. } | NodeKind::Column { .. }) {
-            if let Some(action) = &node.action {
-                out.push(Leaf {
-                    key: format!("{plugin}/{layer}{path}!hit"),
-                    kind: NodeKind::Spacer { size: 0.0 },
-                    action: Some((plugin.to_string(), action.clone())),
-                    r,
-                });
-            }
+        if matches!(node.kind, NodeKind::Row { .. } | NodeKind::Column { .. }) && (node.action.is_some() || node.tooltip.is_some()) {
+            out.push(Leaf {
+                key: format!("{plugin}/{layer}{path}!hit"),
+                kind: NodeKind::Spacer { size: 0.0 },
+                action: node.action.as_ref().map(|a| (plugin.to_string(), a.clone())),
+                tooltip: node.tooltip.clone(),
+                r,
+            });
         }
         match &node.kind {
             NodeKind::Row { children, gap } => {
@@ -590,6 +599,7 @@ impl Scene {
                     key,
                     kind: kind.clone(),
                     action: node.action.as_ref().map(|a| (plugin.to_string(), a.clone())),
+                    tooltip: node.tooltip.clone(),
                     r,
                 });
             }
@@ -826,11 +836,15 @@ impl Scene {
             elem.re = None;
         }
         self.hits.clear();
+        self.tips.clear();
         if let Some((plugin, action, r)) = alert_hit {
             self.hits.push(Hit { layer: LayerId::Alert, r, plugin, action, key: None, seek: false });
         }
         for (leaves, layer) in [(leaves_c, LayerId::Compact), (leaves_a, LayerId::Alert), (leaves_e, LayerId::Expanded)] {
             for leaf in leaves {
+                if let Some(text) = leaf.tooltip.as_ref().filter(|t| !t.is_empty()) {
+                    self.tips.push(Tip { layer, r: leaf.r, text: text.clone() });
+                }
                 if let Some((plugin, action)) = &leaf.action {
                     self.hits.push(Hit {
                         layer,
@@ -1137,6 +1151,13 @@ impl Scene {
             NodeKind::Ring { size, .. } if *size >= 36.0 => Some(self.g.text_format(
                 "Segoe UI Variable Display",
                 (size * 0.26).clamp(10.0, 18.0),
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+            )?),
+            // Anel pequeno com valor no miolo (ex.: "42%" num anel de 24 px).
+            NodeKind::Ring { size, label: Some(_), .. } => Some(self.g.text_format(
+                "Segoe UI Variable Text",
+                (size * 0.34).clamp(7.0, 11.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?),
@@ -1725,6 +1746,16 @@ impl Scene {
         let (layer, lx, ly) = self.local(x, y)?;
         // Os mais específicos (botões) foram adicionados depois das áreas inteiras.
         self.hits.iter().rev().find(|h| h.layer == layer && h.r.contains(lx, ly))
+    }
+
+    /// Dica sob o ponto (px da janela): o texto e a área do elemento, em px da janela.
+    pub fn tooltip_at(&self, x: f32, y: f32) -> Option<(String, (f32, f32, f32, f32))> {
+        let (layer, lx, ly) = self.local(x, y)?;
+        let tip = self.tips.iter().rev().find(|t| t.layer == layer && t.r.contains(lx, ly))?;
+        // Volta para px da janela: (local × escala) + origem da camada.
+        let s = self.scale;
+        let (ox, oy) = (x - lx * s, y - ly * s);
+        Some((tip.text.clone(), (ox + tip.r.x * s, oy + tip.r.y * s, tip.r.w * s, tip.r.h * s)))
     }
 
     /// Barra arrastável sob o ponto (px da janela): (plugin, ação, chave).

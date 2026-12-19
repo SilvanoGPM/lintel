@@ -542,6 +542,9 @@ pub struct Node {
     /// Numa linha, divide o espaço que sobra (como `flex-grow`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub grow: f32,
+    /// Dica que aparece quando o mouse para sobre o elemento (pode ter várias linhas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -758,7 +761,7 @@ pub mod ui {
     use super::*;
 
     pub fn node(kind: NodeKind) -> Node {
-        Node { kind, key: None, action: None, grow: 0.0 }
+        Node { kind, key: None, action: None, grow: 0.0, tooltip: None }
     }
 
     impl Node {
@@ -772,6 +775,10 @@ pub mod ui {
         }
         pub fn grow(mut self, grow: f32) -> Self {
             self.grow = grow;
+            self
+        }
+        pub fn tooltip(mut self, text: impl Into<String>) -> Self {
+            self.tooltip = Some(text.into());
             self
         }
     }

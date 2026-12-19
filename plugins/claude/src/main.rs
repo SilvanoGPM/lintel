@@ -527,16 +527,28 @@ impl App {
         if let Some(u) = self.usage.as_ref().filter(|_| self.cfg.show_usage) {
             // Uso semanal do plano: anel (cor pelo valor) e a porcentagem.
             head.push(gap(4.0));
-            head.push(node(NodeKind::Ring {
-                value: (u.week / 100.0).clamp(0.0, 1.0),
-                size: 18.0,
-                thickness: 2.5,
-                color: None,
-                label: None,
-                icon: None,
-                caption: None,
-            }));
-            head.push(text_color(format!("{:.0}% semana", u.week), TextStyle::Caption, "dim"));
+            let pct = u.week.round().clamp(0.0, 999.0) as u32;
+            let mut tip = format!("Uso semanal do plano: {pct}%");
+            if let Some(reset) = u.week_resets.as_deref().and_then(usage::reset_label) {
+                tip.push_str(&format!("\nReinicia {reset}"));
+            }
+            if let Some(session) = u.session {
+                tip.push_str(&format!("\nSessão atual (5 h): {:.0}%", session));
+            }
+            head.push(
+                node(NodeKind::Ring {
+                    value: (u.week / 100.0).clamp(0.0, 1.0),
+                    size: 24.0,
+                    thickness: 2.5,
+                    color: None,
+                    // "100%" não cabe no miolo.
+                    label: Some(if pct >= 100 { pct.to_string() } else { format!("{pct}%") }),
+                    icon: None,
+                    caption: None,
+                })
+                .key("claude-week")
+                .tooltip(tip),
+            );
         }
         let header = row_gap(8.0, head);
         let mut rows = vec![header];

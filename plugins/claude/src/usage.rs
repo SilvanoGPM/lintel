@@ -85,8 +85,88 @@ pub fn fetch(token: &str) -> Result<Usage, Error> {
     }
 }
 
+/// Dias desde 1970-01-01 (calendário civil).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+/// "2026-12-26T10:00:00.123+00:00" (ou "…Z") → segundos Unix.
+fn parse_iso(iso: &str) -> Option<i64> {
+    let n = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, sec) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?);
+    let tail = &iso[19..];
+    let tail = tail.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    let offset = match tail.as_bytes().first() {
+        Some(b'+') | Some(b'-') => {
+            let sign = if tail.starts_with('-') { -1 } else { 1 };
+            let oh = tail.get(1..3)?.parse::<i64>().ok()?;
+            let om = tail.get(4..6).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            sign * (oh * 3600 + om * 60)
+        }
+        _ => 0,
+    };
+    Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset)
+}
+
+/// Data e hora locais do reinício: (ano, mês, dia, hora, minuto).
+pub type Local = (i64, i64, i64, i64, i64);
+
+/// Segundos Unix → hora local do Windows (com horário de verão).
+fn to_local(unix: i64) -> Option<Local> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    let ticks = (unix + 11_644_473_600) as u64 * 10_000_000;
+    let ft = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some((local.wYear as i64, local.wMonth as i64, local.wDay as i64, local.wHour as i64, local.wMinute as i64))
+}
+
+/// "hoje às 15:00", "amanhã às 09:30" ou "sáb., 26/12 às 07:00".
+pub fn reset_text(at: Local, today: (i64, i64, i64)) -> String {
+    let (y, m, d, h, mi) = at;
+    let day = days_from_civil(y, m, d);
+    let hour = format!("{h:02}:{mi:02}");
+    match day - days_from_civil(today.0, today.1, today.2) {
+        0 => format!("hoje às {hour}"),
+        1 => format!("amanhã às {hour}"),
+        _ => {
+            // 1970-01-01 foi quinta.
+            let week = ["qui.", "sex.", "sáb.", "dom.", "seg.", "ter.", "qua."][day.rem_euclid(7) as usize];
+            format!("{week}, {d:02}/{m:02} às {hour}")
+        }
+    }
+}
+
+/// Quando o limite semanal reinicia, em texto (hora local).
+pub fn reset_label(iso: &str) -> Option<String> {
+    let at = to_local(parse_iso(iso)?)?;
+    let now = to_local(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)?;
+    Some(reset_text(at, (now.0, now.1, now.2)))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reinicio() {
+        assert_eq!(super::parse_iso("1970-01-02T00:00:00Z"), Some(86400));
+        assert_eq!(super::parse_iso("2026-12-26T10:00:00.123456+00:00"), super::parse_iso("2026-12-26T07:00:00-03:00"));
+        let today = (2026, 12, 19);
+        assert_eq!(super::reset_text((2026, 12, 19, 15, 0), today), "hoje às 15:00");
+        assert_eq!(super::reset_text((2026, 12, 20, 9, 5), today), "amanhã às 09:05");
+        // 26/12/2026 é um sábado.
+        assert_eq!(super::reset_text((2026, 12, 26, 7, 0), today), "sáb., 26/12 às 07:00");
+    }
+
     use super::*;
     use island_sdk::json;
 

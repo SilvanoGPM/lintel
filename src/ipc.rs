@@ -116,6 +116,10 @@ pub fn command_from_args() -> String {
         if arg == "--expand" {
             return "expand".into();
         }
+        // `--tooltip=x,y` (px da janela da ilha): mostra a dica daquele ponto (testes).
+        if let Some(point) = arg.strip_prefix("--tooltip=") {
+            return format!("tooltip {point}");
+        }
         // `--install=<arquivo.zip|pasta>`: instala um plugin (caminho relativo vira absoluto).
         if let Some(path) = arg.strip_prefix("--install=") {
             let path = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
@@ -148,6 +152,12 @@ pub fn handle(text: &str) {
             crate::window::dispatch_action(plugin, id, value);
         }
         "expand" => crate::window::expand_island(),
+        "tooltip" => {
+            let point = words.next().and_then(|p| p.split_once(','));
+            if let Some((Ok(x), Ok(y))) = point.map(|(x, y)| (x.trim().parse::<f32>(), y.trim().parse::<f32>())) {
+                crate::window::test_tooltip(x, y);
+            }
+        }
         "install" => crate::settings::install_package_path(body.trim()),
         "send" => {
             let Some(plugin) = words.next() else { return };

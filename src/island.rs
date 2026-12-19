@@ -493,6 +493,11 @@ impl Island {
         let _ = self.scene.seek_preview(key, fraction);
     }
 
+    /// Dica sob o ponto (px da janela): texto e área do elemento.
+    pub fn tooltip_at(&self, x: f32, y: f32) -> Option<(String, (f32, f32, f32, f32))> {
+        self.scene.tooltip_at(x, y)
+    }
+
     pub fn hover(&mut self, point: Option<(f32, f32)>) {
         let _ = self.scene.hover(point);
     }

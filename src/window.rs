@@ -723,6 +723,7 @@ fn go(hwnd: HWND, mode: Mode) {
     if prev == mode {
         return;
     }
+    crate::tooltip::hide(hwnd);
     let back_to_rest = mode == Mode::Hidden || mode == rest;
     unsafe {
         let _ = KillTimer(Some(hwnd), TIMER_SETTLE);
@@ -1417,6 +1418,13 @@ pub fn show_island() {
     }
 }
 
+/// Mostra a dica do ponto (px da janela) como se o mouse tivesse parado ali (`--tooltip=`).
+pub fn test_tooltip(x: f32, y: f32) {
+    if let Some((hwnd, tip)) = with_state(|s| (s.hwnd, s.island.tooltip_at(x, y))) {
+        crate::tooltip::hover(hwnd, tip);
+    }
+}
+
 /// Expande a ilha se ainda não estiver expandida (`--expand`).
 pub fn expand_island() {
     if let Some((hwnd, mode)) = with_state(|s| (s.hwnd, s.mode)) {
@@ -1852,6 +1860,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_LBUTTONDOWN => {
+            crate::tooltip::hide(hwnd);
             let (x, y) = point_from_lparam(lparam);
             // Barra arrastável (posição da mídia): segue o mouse até soltar.
             let seek = with_state(|s| {
@@ -1941,7 +1950,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 track_mouse_leave(hwnd);
             }
             if mode != Mode::Hidden {
-                with_state(|s| s.island.hover(inside.then_some((x, y))));
+                let tip = with_state(|s| {
+                    s.island.hover(inside.then_some((x, y)));
+                    inside.then(|| s.island.tooltip_at(x, y)).flatten()
+                })
+                .flatten();
+                crate::tooltip::hover(hwnd, tip);
             }
             if inside {
                 let _ = KillTimer(Some(hwnd), TIMER_HIDE);
@@ -1975,6 +1989,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 s.tracking_mouse = false;
                 s.island.hover(None);
             });
+            crate::tooltip::hide(hwnd);
             let _ = KillTimer(Some(hwnd), TIMER_EXPAND);
             schedule_hide(hwnd);
             LRESULT(0)
@@ -1983,6 +1998,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             let id = wparam.0;
             match id {
+                crate::tooltip::TIMER_TIP => {
+                    crate::tooltip::timer(hwnd);
+                    return LRESULT(0);
+                }
                 TIMER_FULLSCREEN => {
                     update_fullscreen_visibility(hwnd);
                     return LRESULT(0);
