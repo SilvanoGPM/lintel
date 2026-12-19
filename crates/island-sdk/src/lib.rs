@@ -634,7 +634,8 @@ pub enum NodeKind {
         text: String,
         #[serde(default)]
         style: TextStyle,
-        /// "#RRGGBB", "#RRGGBBAA" ou "dim".
+        /// "#RRGGBB", "#RRGGBBAA" ou uma cor do tema: "text", "dim", "icon", "accent", "green",
+        /// "yellow", "orange", "red", "blue", "purple"… (com alfa opcional: "text:0.6").
         #[serde(default, skip_serializing_if = "Option::is_none")]
         color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

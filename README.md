@@ -152,6 +152,8 @@ fn main() {
 
 **Interface:** o plugin descreve nós (`row`, `column`, `text`, `icon` (glifo Segoe Fluent), `image` / `image_on` (com fundo), `svg`, `ring`, `progress` (com `seekable` + uma ação, vira arrastável e manda a fração 0..1 em `value`), `equalizer`, `button`, `text_button`, `spinner`, `burst` (logo em raios; animado = pontas pulsando em onda), `dot`) e a ilha os desenha, com animações de entrada, saída e mudança. Itens com ação entram na navegação por teclado da expandida. Qualquer nó pode ter `tooltip`: uma dica (uma ou mais linhas) que aparece embaixo dele quando o mouse para em cima.
 
+**Cores:** além de `#RRGGBB` / `#RRGGBBAA`, os nós aceitam as cores do tema pelo nome: `text`, `dim` (ou `muted`), `icon`, `accent`, `surface`, `track`, `background`, `border`, `green` (`success`), `yellow`, `orange` (`warning`), `red` (`danger`), `blue` (`info`) e `purple`, com alfa opcional (`text:0.6`). Com "Adaptar as cores dos plugins" ligado no tema (padrão), branco, cinzas e as cores de sistema conhecidas (`#30D158`, `#FF453A`, `#0A84FF`…) também viram as do tema; cores de marca ficam como estão. No tema Escuro nada muda.
+
 Para distribuir: um `.zip` com `plugin.json` + o executável (e o `logo.svg`, se houver). Qualquer linguagem que leia e escreva JSON em stdin/stdout serve.
 
 ## Linha de comando (atalhos, scripts e hooks)
@@ -160,7 +162,7 @@ Com a ilha rodando, uma segunda chamada do `dynamic-island.exe` manda o pedido p
 
 | Comando | Efeito |
 |---|---|
-| `--settings[=página]` | Abre as configurações (`geral`, `aparecer`, `atalho`, `posicao`, `aparencia`, `plugins`, `plugin:<id>`). |
+| `--settings[=página]` | Abre as configurações (`geral`, `aparecer`, `atalho`, `posicao`, `aparencia`, `tema` (editor do tema em uso), `plugins`, `plugin:<id>`). |
 | `--palette[=texto]` | Abre a paleta (já com uma busca). |
 | `--expand` | Abre a ilha expandida. |
 | `--tooltip=x,y` | Mostra a dica do elemento naquele ponto (px da janela da ilha), como se o mouse parasse ali (testes). |
@@ -179,8 +181,26 @@ Com a ilha rodando, uma segunda chamada do `dynamic-island.exe` manda o pedido p
 | Comportamento | Expandir ao parar o mouse em cima (+ atraso), clique na ilha compacta, sempre visível, visível enquanto toca mídia |
 | Atalho | Atalhos da ilha, da paleta e de fixar (gravar a combinação; avisa se outro programa já a usa), alternar ou só abrir, abrir expandida ou compacta, fechar sozinha |
 | Posição | Monitor, posição horizontal livre (a ilha pode ser **arrastada** com a página aberta), centralizar |
-| Aparência | Tamanho (escala tudo), largura máxima da compacta, largura da expandida, opacidade, blur do fundo, velocidade das animações |
+| Aparência | Tema (galeria, personalizar, importar/exportar, copiar/colar), tamanho (escala tudo), largura máxima da compacta, largura da expandida, opacidade, blur do fundo, velocidade das animações |
 | Plugins | Ligar/desligar, configurar, reiniciar, ver log, remover e instalar plugins |
+
+### Temas
+
+O tema vale para a ilha, a paleta e as dicas. Prontos: Escuro (padrão), Claro, Dracula, Monokai, Sublime (Mariana), One Dark, Nord, Solarized Dark e Light, Gruvbox Dark, Tokyo Night, Catppuccin Mocha e Latte, GitHub Dark e Light, Rosé Pine, Night Owl, Ayu Mirage e Alto contraste.
+
+Em **Aparência › Personalizar** dá para mudar 15 cores (fundo, fundo final, texto, texto secundário, ícones, destaque, superfície, trilhos, borda e as cores de sistema), fundo sólido ou em gradiente (vertical ou horizontal), fonte, cantos da compacta e da expandida, orelhas, espessura da borda e se as cores dos plugins se adaptam. Os prontos não mudam: a primeira mudança num deles cria a sua cópia (ex.: "Dracula (personalizado)").
+
+Os temas do usuário ficam em `%APPDATA%\dynamic-island\themes\<nome>.json` (o `config.toml` guarda `theme = "dracula"` ou `theme = "user:<nome>"`). **Exportar…** grava o tema em uso num `.json`; **Importar…** e **Colar** aceitam o mesmo formato (campos que faltam vêm do Escuro):
+
+```json
+{
+  "format": "dynamic-island-theme", "version": 1, "name": "Meu tema", "author": "",
+  "colors": { "background": "#282A36", "background_end": "#1E1F29", "text": "#F8F8F2", "accent": "#BD93F9" },
+  "gradient": "solid", "border_width": 0,
+  "shape": { "compact_radius": 14, "expanded_radius": 28, "ears": true },
+  "font": "", "system_accent": false, "adapt_plugin_colors": true
+}
+```
 
 ## Variáveis de ambiente (testes/diagnóstico)
 
