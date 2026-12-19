@@ -1,0 +1,22 @@
+{
+  "id": "cleanup",
+  "name": "Limpeza",
+  "description": "Mostra o que ocupa espaço no disco (pastas, extensões e maiores arquivos, como o WizTree) e limpa temporários do Windows, node_modules/builds de projetos parados e Docker/WSL. Na paleta: \"Espaço em disco\" e \"Limpeza\".",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-cleanup.exe",
+  "icon": "EA99",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "open_hotkey", "title": "Atalho de \"Espaço em disco\"", "type": "hotkey", "command": "open", "default": "" },
+    { "key": "show_expanded", "title": "Mostrar o disco na ilha expandida", "description": "Espaço livre e quanto dá para limpar, com botões para explorar e limpar.", "type": "toggle", "default": true },
+    { "key": "drives", "title": "Unidades acompanhadas", "description": "Letras separadas por vírgula (ex.: C, D). A primeira aparece na ilha; todas entram no aviso de pouco espaço.", "type": "text", "default": "C", "placeholder": "C" },
+    { "key": "low_space_gb", "title": "Avisar com pouco espaço", "description": "A ilha desce quando o espaço livre de uma unidade fica abaixo disto.", "type": "slider", "min": 0, "max": 100, "step": 5, "default": 10, "unit": " GB", "min_label": "Nunca" },
+    { "key": "idle_days", "title": "Projeto parado há", "description": "node_modules e pastas de build só entram na limpeza se o projeto não muda há este tempo.", "type": "slider", "min": 7, "max": 180, "step": 1, "default": 30, "unit": " dias" },
+    { "key": "project_roots", "title": "Pastas de projetos", "description": "Onde procurar node_modules e builds quando não há uma verificação do disco (a verificação acha em qualquer lugar). As pastas do plugin Desenvolvimento e os Favoritos também valem.", "type": "list", "item_title": "path", "add_label": "Adicionar pasta", "add_pick": "path",
+      "fields": [ { "key": "path", "title": "Pasta", "type": "path", "folder": true } ] },
+    { "key": "wsl_projects", "title": "Procurar projetos no WSL", "description": "Nas distros que estão rodando (pela própria distro, sem acordar nenhuma).", "type": "toggle", "default": true },
+    { "key": "temp_min_age_hours", "title": "Temporários com mais de", "description": "Arquivos temporários mais novos ficam (podem estar em uso).", "type": "slider", "min": 0, "max": 168, "step": 6, "default": 24, "unit": " h" },
+    { "key": "dry_run", "title": "Só simular", "description": "A limpeza só lista no log o que apagaria e quanto liberaria, sem apagar nada.", "type": "toggle", "default": false }
+  ]
+}
