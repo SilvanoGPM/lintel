@@ -3,6 +3,8 @@
 //! um reinício da ilha não perde o tempo que estava correndo.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use island_sdk::ui::{self, node};
@@ -254,6 +256,8 @@ struct Plugin {
     expanded: bool,
     /// Último texto publicado (só republica quando o segundo muda).
     shown: String,
+    /// Liga o tique: sem nada correndo, o processo fica parado.
+    ticking: Arc<AtomicBool>,
 }
 
 fn now() -> f64 {
@@ -282,6 +286,7 @@ impl Plugin {
     }
 
     fn changed(&mut self) {
+        self.ticking.store(self.run.as_ref().is_some_and(|r| r.paused_at.is_none()), Ordering::Relaxed);
         self.save();
         self.shown.clear();
         self.publish();
@@ -552,13 +557,27 @@ impl Plugin {
 
 fn main() {
     run::<Custom>(|ctx: Ctx, rx, tx| {
+        let ticking = Arc::new(AtomicBool::new(false));
+        let flag = ticking.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(TICK);
-            if tx.send(Event::Custom(Custom::Tick)).is_err() {
-                break;
+            if flag.load(Ordering::Relaxed) {
+                std::thread::sleep(TICK);
+                if tx.send(Event::Custom(Custom::Tick)).is_err() {
+                    break;
+                }
+            } else {
+                std::thread::park_timeout(Duration::from_secs(1));
             }
         });
-        let mut p = Plugin { ctx, cfg: Settings::from(&Value::Null), run: None, store: None, expanded: false, shown: String::new() };
+        let mut p = Plugin {
+            ctx,
+            cfg: Settings::from(&Value::Null),
+            run: None,
+            store: None,
+            expanded: false,
+            shown: String::new(),
+            ticking,
+        };
         for event in rx {
             match event {
                 Event::Host(HostMsg::Init { settings, data_dir, .. }) => {
@@ -566,6 +585,7 @@ fn main() {
                     let path = PathBuf::from(data_dir).join("cache").join("timer.json");
                     p.run = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).and_then(|v: Value| Run::from_json(&v));
                     p.store = Some(path);
+                    p.ticking.store(p.run.as_ref().is_some_and(|r| r.paused_at.is_none()), Ordering::Relaxed);
                     p.publish();
                 }
                 Event::Host(HostMsg::Settings { settings }) => {
