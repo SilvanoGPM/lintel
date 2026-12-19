@@ -123,6 +123,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-timer"
+version = "1.0.0"
+dependencies = [
+ "island-sdk",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

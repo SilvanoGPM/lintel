@@ -1,0 +1,19 @@
+{
+  "id": "timer",
+  "name": "Timer",
+  "description": "Timer, pomodoro e cronômetro vivendo na ilha compacta, com controles na expandida e na paleta.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-timer.exe",
+  "icon": "E916",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "focus_min", "title": "Pomodoro: foco", "type": "slider", "min": 5, "max": 90, "step": 5, "default": 25, "unit": " min" },
+    { "key": "break_min", "title": "Pomodoro: pausa curta", "type": "slider", "min": 1, "max": 30, "step": 1, "default": 5, "unit": " min" },
+    { "key": "long_break_min", "title": "Pomodoro: pausa longa", "type": "slider", "min": 5, "max": 60, "step": 5, "default": 15, "unit": " min" },
+    { "key": "cycles", "title": "Pomodoro: focos até a pausa longa", "type": "slider", "min": 2, "max": 8, "step": 1, "default": 4 },
+    { "key": "auto_next", "title": "Pomodoro: seguir sozinho", "description": "Ao fim de cada etapa, a próxima começa sem esperar você.", "type": "toggle", "default": true },
+    { "key": "sound", "title": "Som ao terminar", "type": "toggle", "default": true },
+    { "key": "keep_visible", "title": "Ilha visível enquanto roda", "description": "A ilha compacta fica à vista com o tempo (com a opção da ilha \"visível enquanto toca mídia\").", "type": "toggle", "default": true }
+  ]
+}
