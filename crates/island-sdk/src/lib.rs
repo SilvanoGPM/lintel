@@ -71,6 +71,45 @@ pub struct SettingDef {
 pub struct SettingOption {
     pub value: String,
     pub label: String,
+    /// Submenu onde a opção aparece (as do mesmo grupo ficam juntas, depois das sem grupo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Contexto curto: à direita no menu e depois do nome no campo ("Cards · Projeto X").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Com `filter_by` no `Select`: a opção só aparece quando aquele campo vale isto (vazio
+    /// lá = mostra todas).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl SettingOption {
+    pub fn new(value: impl Into<String>, label: impl Into<String>) -> Self {
+        Self { value: value.into(), label: label.into(), group: None, detail: None, scope: None }
+    }
+
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn scope(mut self, scope: impl Into<String>) -> Self {
+        self.scope = Some(scope.into());
+        self
+    }
+
+    /// Nome com o contexto, como aparece no campo escolhido.
+    pub fn full_label(&self) -> String {
+        match &self.detail {
+            Some(d) if !d.is_empty() => format!("{} · {d}", self.label),
+            _ => self.label.clone(),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -143,6 +182,10 @@ pub enum SettingKind {
         /// Texto quando nada está escolhido.
         #[serde(default)]
         placeholder: String,
+        /// Chave de outro campo (no mesmo item, numa lista): só aparecem as opções com
+        /// `scope` igual ao valor dele (ex.: os campos do banco escolhido ao lado).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter_by: Option<String>,
     },
     /// Botão que manda `Action { id: key }` ao plugin. Com `pick`, abre antes um seletor e
     /// manda o caminho escolhido em `value`.

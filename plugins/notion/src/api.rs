@@ -20,11 +20,13 @@ use crate::props::Prop;
 const BASE: &str = "https://api.notion.com/v1";
 const VERSION: &str = "2026-03-11";
 
-/// Erro de uma chamada: `auth` = token recusado (401, expirou ou foi revogado).
+/// Erro de uma chamada: `auth` = token recusado (401, expirou ou foi revogado); `wait` = o
+/// Notion pediu para esperar (429).
 #[derive(Debug, Clone)]
 pub struct ApiError {
     pub auth: bool,
     pub message: String,
+    pub wait: bool,
 }
 
 impl std::fmt::Display for ApiError {
@@ -36,7 +38,7 @@ impl std::fmt::Display for ApiError {
 pub type ApiResult<T> = Result<T, ApiError>;
 
 fn err(message: impl Into<String>) -> ApiError {
-    ApiError { auth: false, message: message.into() }
+    ApiError { auth: false, message: message.into(), wait: false }
 }
 
 /// Uma chamada à API. O token só vai no cabeçalho (nunca em log ou mensagem de erro).
@@ -64,10 +66,10 @@ fn call(token: &str, method: &str, path: &str, body: Option<&Value>) -> ApiResul
     }
     let detail = value["message"].as_str().unwrap_or("").to_string();
     Err(match response.status {
-        401 => ApiError { auth: true, message: "O Notion recusou o token (expirou ou foi revogado)".into() },
+        401 => ApiError { auth: true, message: "O Notion recusou o token (expirou ou foi revogado)".into(), wait: false },
         403 => err(format!("Sem permissão: {detail}")),
         404 => err("Não encontrado no Notion (o banco foi apagado ou o token não tem acesso)"),
-        429 => err("O Notion pediu para esperar (muitas chamadas)"),
+        429 => ApiError { wait: true, ..err("O Notion pediu para esperar (muitas chamadas)") },
         s if detail.is_empty() => err(format!("Erro {s} do Notion")),
         _ => err(detail),
     })
@@ -90,6 +92,10 @@ pub struct Source {
     pub title: String,
     /// Banco que o contém (para abrir no Notion).
     pub database_id: String,
+    /// Onde o banco está: ("page_id" ou "block_id", id). Sem isso: na raiz do espaço.
+    pub parent: Option<(String, String)>,
+    /// Última edição (ISO 8601).
+    pub edited: String,
 }
 
 impl Source {
@@ -117,19 +123,68 @@ pub fn sources(token: &str) -> ApiResult<Vec<Source>> {
                 continue;
             }
             let title = crate::props::plain(&r["title"]);
-            out.push(Source {
-                id: r["id"].as_str().unwrap_or("").to_string(),
-                title: if title.trim().is_empty() { "Sem título".into() } else { title.trim().to_string() },
-                database_id: r["parent"]["database_id"].as_str().unwrap_or("").to_string(),
-            });
+            out.push(source_from(r, &title));
         }
         cursor = v["next_cursor"].as_str().map(String::from);
         if !v["has_more"].as_bool().unwrap_or(false) || cursor.is_none() {
             break;
         }
     }
-    out.sort_by_key(|s| s.title.to_lowercase());
+    out.sort_by_key(|s| sort_key(&s.title));
     Ok(out)
+}
+
+fn source_from(r: &Value, title: &str) -> Source {
+    let parent = &r["database_parent"];
+    let kind = parent["type"].as_str().unwrap_or("");
+    let parent = match kind {
+        "page_id" | "block_id" => parent[kind].as_str().map(|id| (kind.to_string(), id.to_string())),
+        _ => None,
+    };
+    Source {
+        id: r["id"].as_str().unwrap_or("").to_string(),
+        title: if title.trim().is_empty() { "Sem título".into() } else { title.trim().to_string() },
+        database_id: r["parent"]["database_id"].as_str().unwrap_or("").to_string(),
+        parent,
+        edited: r["last_edited_time"].as_str().unwrap_or("").to_string(),
+    }
+}
+
+/// Chave de ordem: sem emoji e símbolos no começo ("💡 Ideias" fica junto de "Ideias").
+pub fn sort_key(title: &str) -> String {
+    title.trim_start_matches(|c: char| !c.is_alphanumeric()).to_lowercase()
+}
+
+/// Título da página onde um banco está (sobe pelos blocos, como colunas e toggles). `None` =
+/// sem título ou sem acesso; erro só para token recusado ou "espere".
+pub fn parent_title(token: &str, kind: &str, id: &str) -> ApiResult<Option<String>> {
+    let (mut kind, mut id) = (kind.to_string(), id.to_string());
+    for _ in 0..5 {
+        let path = match kind.as_str() {
+            "page_id" => format!("/pages/{id}"),
+            "block_id" => format!("/blocks/{id}"),
+            _ => return Ok(None),
+        };
+        let v = match call(token, "GET", &path, None) {
+            Ok(v) => v,
+            Err(e) if e.auth || e.wait => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        if kind == "page_id" {
+            return Ok(page_title(&v));
+        }
+        let parent = &v["parent"];
+        kind = parent["type"].as_str().unwrap_or("").to_string();
+        id = parent[kind.as_str()].as_str().unwrap_or("").to_string();
+    }
+    Ok(None)
+}
+
+fn page_title(page: &Value) -> Option<String> {
+    let props = page["properties"].as_object()?;
+    let title = props.values().find(|p| p["type"] == "title")?;
+    let text = crate::props::plain(&title["title"]).trim().to_string();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Esquema (propriedades) de um banco.
@@ -300,6 +355,25 @@ pub fn open(url: &str, in_app: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn banco_e_pagina() {
+        let r = serde_json::json!({
+            "id": "ds1",
+            "title": [{ "plain_text": " Cards " }],
+            "parent": { "type": "database_id", "database_id": "db1" },
+            "database_parent": { "type": "page_id", "page_id": "pg1" },
+            "last_edited_time": "2026-03-17T10:00:00.000Z"
+        });
+        let s = super::source_from(&r, &crate::props::plain(&r["title"]));
+        assert_eq!((s.title.as_str(), s.database_id.as_str()), ("Cards", "db1"));
+        assert_eq!(s.parent, Some(("page_id".to_string(), "pg1".to_string())));
+        let root = serde_json::json!({ "id": "x", "database_parent": { "type": "workspace", "workspace": true } });
+        assert_eq!(super::source_from(&root, "").parent, None);
+        let page = serde_json::json!({ "properties": { "Nome": { "type": "title", "title": [{ "plain_text": "Projeto A" }] }, "Tags": { "type": "multi_select" } } });
+        assert_eq!(super::page_title(&page).as_deref(), Some("Projeto A"));
+        assert_eq!(super::sort_key("💡 Ideias"), "ideias");
+    }
+
     use super::*;
 
     #[test]
@@ -307,7 +381,7 @@ mod tests {
         assert!(looks_like_token("ntn_1234567890abcdefghijklmnopqrstuvwxyzABCD"));
         assert!(!looks_like_token("minha senha secreta com espaços e tudo mais"));
         assert!(!looks_like_token("curto"));
-        let s = Source { id: "a-b".into(), title: "x".into(), database_id: "1234-5678".into() };
+        let s = Source { id: "a-b".into(), title: "x".into(), database_id: "1234-5678".into(), parent: None, edited: String::new() };
         assert_eq!(s.url(), "https://www.notion.so/12345678");
     }
 }

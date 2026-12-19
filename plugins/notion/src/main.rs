@@ -1,6 +1,6 @@
 //! Plugin do Notion: lembretes de um banco (simula o "Inbox": a ilha avisa quando a data de
 //! uma página chega e mostra quantos vencidos você ainda não viu) e "Inserir TODO rápido"
-//! pela paleta, num banco e com campos extras escolhidos nas configurações.
+//! pela paleta, em bancos escolhidos nas configurações, cada um com os seus campos extras.
 //!
 //! Toda chamada de rede roda numa thread e volta como evento: o laço principal nunca espera.
 
@@ -34,11 +34,8 @@ struct Settings {
     alerts: bool,
     window_days: i64,
     poll_min: u64,
-    todo_db: String,
-    /// Outros bancos que dá para escolher na hora de lançar.
-    todo_dbs: Vec<String>,
-    /// (banco ou "" = todos, campo, valor).
-    todo_fields: Vec<(String, String, String)>,
+    /// Bancos do TODO (o primeiro é o padrão), cada um com os seus campos extras.
+    todo_banks: Vec<Bank>,
     todo_alert: bool,
     open_in_app: bool,
 }
@@ -58,29 +55,10 @@ impl Settings {
             alerts: b("alerts", true),
             window_days: n("window_days", 7.0).clamp(1.0, 60.0) as i64,
             poll_min: n("poll_min", 2.0).clamp(1.0, 60.0) as u64,
-            todo_db: s("todo_db"),
-            todo_dbs: v
-                .get("todo_dbs")
+            todo_banks: v
+                .get("todo_banks")
                 .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|f| f.get("db")?.as_str().map(|d| d.trim().to_string()))
-                        .filter(|d| !d.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default(),
-            todo_fields: v
-                .get("todo_fields")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|f| {
-                            let p = f.get("property")?.as_str()?.trim();
-                            let get = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
-                            (!p.is_empty()).then(|| (get("db"), p.to_string(), get("value")))
-                        })
-                        .collect()
-                })
+                .map(|a| a.iter().filter_map(Bank::from).collect())
                 .unwrap_or_default(),
             todo_alert: b("todo_alert", true),
             open_in_app: b("open_in_app", true),
@@ -94,13 +72,140 @@ impl Settings {
     /// Bancos do TODO: o padrão primeiro, depois os outros (sem repetir).
     fn todo_targets(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for id in std::iter::once(&self.todo_db).chain(&self.todo_dbs) {
-            if !id.is_empty() && !out.contains(id) {
-                out.push(id.clone());
+        for bank in &self.todo_banks {
+            if !out.contains(&bank.db) {
+                out.push(bank.db.clone());
             }
         }
         out
     }
+
+    /// Campos extras de um banco do TODO.
+    fn todo_fields(&self, db: &str) -> Vec<(String, String)> {
+        self.todo_banks.iter().find(|b| b.db == db).map(|b| b.fields.clone()).unwrap_or_default()
+    }
+}
+
+/// Campos extras por banco (no item da lista: `field1`/`value1` … `field4`/`value4`).
+const SLOTS: usize = 4;
+
+/// Um banco do TODO e os campos (nome, valor) preenchidos em cada TODO novo.
+#[derive(Clone, Debug, PartialEq)]
+struct Bank {
+    db: String,
+    fields: Vec<(String, String)>,
+}
+
+impl Bank {
+    fn from(item: &Value) -> Option<Self> {
+        let get = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        let db = get("db");
+        let fields = (1..=SLOTS)
+            .filter_map(|i| {
+                let name = get(&format!("field{i}"));
+                (!name.is_empty()).then(|| (name, get(&format!("value{i}"))))
+            })
+            .collect();
+        (!db.is_empty()).then_some(Self { db, fields })
+    }
+}
+
+/// Configuração antiga (banco padrão, outros bancos e campos por banco ou de "todos") → a
+/// lista de bancos com os campos de cada um. `None` = nada a migrar (a lista nova já tem
+/// algo; o host manda a lista vazia como padrão). Depois de migrar, as chaves antigas são
+/// apagadas, então esvaziar a lista nova não traz as antigas de volta.
+fn migrate_todo(v: &Value) -> Option<(Value, usize)> {
+    if v.get("todo_banks").and_then(Value::as_array).is_some_and(|a| !a.is_empty()) {
+        return None;
+    }
+    let text = |x: &Value| x.as_str().unwrap_or("").trim().to_string();
+    let mut dbs: Vec<String> = Vec::new();
+    let others = v.get("todo_dbs").and_then(Value::as_array).into_iter().flatten().map(|i| text(&i["db"]));
+    for db in std::iter::once(text(&v["todo_db"])).chain(others) {
+        if !db.is_empty() && !dbs.contains(&db) {
+            dbs.push(db);
+        }
+    }
+    if dbs.is_empty() {
+        return None;
+    }
+    let fields: Vec<(String, String, String)> = v
+        .get("todo_fields")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|f| (text(&f["db"]), text(&f["property"]), text(&f["value"])))
+        .filter(|(_, p, _)| !p.is_empty())
+        .collect();
+    let mut dropped = 0;
+    let banks = dbs
+        .iter()
+        .map(|db| {
+            let mut item = Map::new();
+            item.insert("db".into(), json!(db));
+            let mine: Vec<_> = fields.iter().filter(|(d, _, _)| d.is_empty() || d == db).collect();
+            dropped += mine.len().saturating_sub(SLOTS);
+            for (i, (_, name, value)) in mine.into_iter().take(SLOTS).enumerate() {
+                item.insert(format!("field{}", i + 1), json!(name));
+                item.insert(format!("value{}", i + 1), json!(value));
+            }
+            Value::Object(item)
+        })
+        .collect();
+    Some((Value::Array(banks), dropped))
+}
+
+/// Página onde o banco está (do cache de títulos), se tiver nome.
+fn db_context(s: &Source, parents: &HashMap<String, String>) -> Option<String> {
+    s.parent.as_ref().and_then(|(_, id)| parents.get(id)).filter(|t| !t.is_empty()).cloned()
+}
+
+/// "2026-03-17T…" → "editado em 17/03/2026".
+fn edited_label(iso: &str) -> Option<String> {
+    let (y, rest) = iso.split_once('-')?;
+    let (m, rest) = rest.split_once('-')?;
+    let d = rest.get(..2)?;
+    Some(format!("editado em {d}/{m}/{y}"))
+}
+
+/// Opções de banco com contexto: a página onde cada um está. Página com dois ou mais bancos
+/// vira submenu; os outros ficam soltos, com a página à direita. Nome repetido sem página
+/// conhecida: a data da última edição.
+fn db_options(sources: &[Source], parents: &HashMap<String, String>) -> Vec<SettingOption> {
+    let contexts: Vec<Option<String>> = sources.iter().map(|s| db_context(s, parents)).collect();
+    let mut per_page: HashMap<&str, usize> = HashMap::new();
+    for c in contexts.iter().flatten() {
+        *per_page.entry(c.as_str()).or_default() += 1;
+    }
+    let mut per_title: HashMap<String, usize> = HashMap::new();
+    for s in sources {
+        *per_title.entry(api::sort_key(&s.title)).or_default() += 1;
+    }
+    let mut out: Vec<(bool, String, String, SettingOption)> = sources
+        .iter()
+        .zip(&contexts)
+        .map(|(s, context)| {
+            let mut o = SettingOption::new(&s.id, &s.title);
+            match context {
+                Some(c) => {
+                    o = o.detail(c);
+                    if per_page[c.as_str()] > 1 {
+                        o = o.group(c);
+                    }
+                }
+                None if per_title[&api::sort_key(&s.title)] > 1 => {
+                    if let Some(e) = edited_label(&s.edited) {
+                        o = o.detail(e);
+                    }
+                }
+                None => {}
+            }
+            let group = o.group.as_deref().map(api::sort_key).unwrap_or_default();
+            (o.group.is_some(), group, api::sort_key(&s.title), o)
+        })
+        .collect();
+    out.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+    out.into_iter().map(|(.., o)| o).collect()
 }
 
 enum Custom {
@@ -111,6 +216,8 @@ enum Custom {
     Schema(String, ApiResult<Vec<Prop>>),
     Pages { source: String, result: ApiResult<Vec<Value>> },
     Created { title: String, db: String, result: ApiResult<String> },
+    /// Títulos das páginas onde os bancos estão (id → título; "" = sem título ou sem acesso).
+    Parents(HashMap<String, String>),
 }
 
 fn spawn(tx: &Sender<Event<Custom>>, f: impl FnOnce() -> Custom + Send + 'static) {
@@ -168,6 +275,10 @@ struct Plugin {
     checking: bool,
     sources: Option<Vec<Source>>,
     sources_error: Option<String>,
+    /// Páginas onde os bancos estão (id → título), guardadas entre execuções.
+    parents: HashMap<String, String>,
+    parents_path: Option<PathBuf>,
+    parents_busy: bool,
     schemas: HashMap<String, Vec<Prop>>,
     schema_pending: HashSet<String>,
     reminders: Vec<Reminder>,
@@ -214,7 +325,7 @@ impl Plugin {
         self.reminders.clear();
         self.reminders_error = None;
         self.ctx.options("reminder_db", Vec::new());
-        self.ctx.options("todo_db", Vec::new());
+        self.ctx.options("todo_banks.db", Vec::new());
         self.ctx.log("conta desconectada");
         self.publish();
     }
@@ -273,19 +384,82 @@ impl Plugin {
         match result {
             Ok(list) => {
                 self.sources_error = list.is_empty().then(|| "Nenhum banco de dados visível para este token.".into());
-                let options: Vec<SettingOption> =
-                    list.iter().map(|s| SettingOption { value: s.id.clone(), label: s.title.clone() }).collect();
-                self.ctx.options("reminder_db", options.clone());
-                self.ctx.options("todo_db", options.clone());
-                self.ctx.options("todo_dbs.db", options);
                 self.sources = Some(list);
+                self.log_context();
+                self.send_db_options();
                 self.send_todo_options();
+                self.resolve_parents();
             }
             Err(e) => {
                 self.on_auth_error(&e);
                 self.sources_error = Some(e.message);
             }
         }
+        self.publish();
+    }
+
+    /// Quantos bancos têm a página conhecida (para conferir a busca na conta real).
+    fn log_context(&self) {
+        let Some(list) = &self.sources else { return };
+        let with_page = list.iter().filter(|s| s.parent.is_some()).count();
+        let named = list.iter().filter(|s| db_context(s, &self.parents).is_some()).count();
+        self.ctx.log(format!("{} banco(s); {with_page} dentro de uma página; {named} com o nome da página", list.len()));
+    }
+
+    fn send_db_options(&self) {
+        let Some(list) = &self.sources else { return };
+        let options = db_options(list, &self.parents);
+        self.ctx.options("reminder_db", options.clone());
+        self.ctx.options("todo_banks.db", options);
+    }
+
+    /// Busca (numa thread) os títulos das páginas onde os bancos estão que ainda não estão no
+    /// cache.
+    fn resolve_parents(&mut self) {
+        let (Some(token), Some(list)) = (self.token.clone(), self.sources.as_ref()) else { return };
+        if self.parents_busy {
+            return;
+        }
+        let mut missing: Vec<(String, String)> = Vec::new();
+        for (kind, id) in list.iter().filter_map(|s| s.parent.as_ref()) {
+            if !self.parents.contains_key(id) && !missing.iter().any(|(_, i)| i == id) {
+                missing.push((kind.clone(), id.clone()));
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+        self.parents_busy = true;
+        spawn(&self.tx, move || {
+            let mut found = HashMap::new();
+            for (kind, id) in missing.into_iter().take(150) {
+                match api::parent_title(&token, &kind, &id) {
+                    Ok(title) => {
+                        found.insert(id, title.unwrap_or_default());
+                    }
+                    // Token recusado ou "espere": fica para a próxima atualização.
+                    Err(_) => break,
+                }
+            }
+            Custom::Parents(found)
+        });
+    }
+
+    fn on_parents(&mut self, found: HashMap<String, String>) {
+        self.parents_busy = false;
+        if found.is_empty() {
+            return;
+        }
+        self.parents.extend(found);
+        self.log_context();
+        if let Some(path) = &self.parents_path {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, json!(self.parents).to_string());
+        }
+        self.send_db_options();
+        self.send_todo_options();
         self.publish();
     }
 
@@ -333,7 +507,7 @@ impl Plugin {
     /// Opções dos campos que dependem do banco e limpeza de escolhas que não existem mais.
     fn send_field_options(&mut self, id: &str) {
         let Some(props) = self.schemas.get(id).cloned() else { return };
-        let option = |p: &Prop| SettingOption { value: p.name.clone(), label: format!("{} · {}", p.name, kind_label(&p.kind)) };
+        let option = |p: &Prop| SettingOption::new(&p.name, format!("{} · {}", p.name, kind_label(&p.kind)));
         let mut fix = Map::new();
         if id == self.cfg.reminder_db {
             let dates: Vec<&Prop> = props.iter().filter(|p| p.kind == "date").collect();
@@ -346,7 +520,7 @@ impl Plugin {
                 }
             }
             let done: Vec<&Prop> = props.iter().filter(|p| p.kind == "checkbox" || p.kind == "status").collect();
-            let mut options = vec![SettingOption { value: String::new(), label: "Nenhum (mostra todos)".into() }];
+            let mut options = vec![SettingOption::new("", "Nenhum (mostra todos)")];
             options.extend(done.iter().map(|p| option(p)));
             self.ctx.options("done_prop", options);
             if !self.cfg.done_prop.is_empty() && !done.iter().any(|p| p.name == self.cfg.done_prop) {
@@ -368,30 +542,42 @@ impl Plugin {
         }
     }
 
-    /// Opções dos campos extras do TODO: os bancos escolhidos e os campos de todos eles.
+    /// Opções dos campos extras do TODO: os campos de cada banco escolhido, marcados com o
+    /// banco (a página do item mostra só os do banco dele).
     fn send_todo_options(&self) {
-        let targets = self.cfg.todo_targets();
-        let mut dbs = vec![SettingOption { value: String::new(), label: "Todos os bancos".into() }];
-        dbs.extend(targets.iter().map(|id| SettingOption { value: id.clone(), label: self.db_title(id) }));
-        self.ctx.options("todo_fields.db", dbs);
-        let mut fields: Vec<SettingOption> = Vec::new();
-        for id in &targets {
-            for p in self.schemas.get(id).into_iter().flatten().filter(|p| props::fillable(&p.kind)) {
-                if !fields.iter().any(|f| f.value == p.name) {
-                    fields.push(SettingOption { value: p.name.clone(), label: format!("{} · {}", p.name, kind_label(&p.kind)) });
+        let mut fields = vec![SettingOption::new("", "Nenhum")];
+        for id in &self.cfg.todo_targets() {
+            let name = self.db_title(id);
+            let mut list: Vec<&Prop> = self.schemas.get(id).into_iter().flatten().filter(|p| props::fillable(&p.kind)).collect();
+            list.sort_by_key(|p| p.name.to_lowercase());
+            fields.extend(
+                list.iter().map(|p| SettingOption::new(&p.name, format!("{} · {}", p.name, kind_label(&p.kind))).scope(id).group(&name)),
+            );
+            // Campo escolhido que o banco não tem (veio de "todos os bancos", ou foi renomeado):
+            // aparece marcado em vez de sumir.
+            if let Some(schema) = self.schemas.get(id) {
+                for (field, _) in self.cfg.todo_fields(id) {
+                    if !schema.iter().any(|p| p.name == field) && !fields.iter().any(|o| o.value == field && o.scope.as_deref() == Some(id)) {
+                        fields.push(SettingOption::new(&field, format!("{field} (não existe neste banco)")).scope(id).group(&name));
+                    }
                 }
             }
         }
-        fields.sort_by_key(|f| f.label.to_lowercase());
-        self.ctx.options("todo_fields.property", fields);
+        for i in 1..=SLOTS {
+            self.ctx.options(&format!("todo_banks.field{i}"), fields.clone());
+        }
     }
 
+    /// Nome do banco; com a página onde ele está quando há outro com o mesmo nome.
     fn db_title(&self, id: &str) -> String {
-        self.sources
-            .as_ref()
-            .and_then(|l| l.iter().find(|s| s.id == id))
-            .map(|s| s.title.clone())
-            .unwrap_or_else(|| "Banco sem acesso".into())
+        let Some(list) = &self.sources else { return "Banco sem acesso".into() };
+        let Some(s) = list.iter().find(|s| s.id == id) else { return "Banco sem acesso".into() };
+        let key = api::sort_key(&s.title);
+        let repeated = list.iter().filter(|o| api::sort_key(&o.title) == key).count() > 1;
+        match db_context(s, &self.parents).filter(|_| repeated) {
+            Some(page) => format!("{} · {page}", s.title),
+            None => s.title.clone(),
+        }
     }
 
     // --- Lembretes ----------------------------------------------------------------------
@@ -530,14 +716,7 @@ impl Plugin {
         }
         let db_title = self.db_title(&source);
         let cached = self.schemas.get(&source).cloned();
-        // Campos de "todos os bancos" e os deste banco.
-        let fields: Vec<(String, String)> = self
-            .cfg
-            .todo_fields
-            .iter()
-            .filter(|(db, _, _)| db.is_empty() || *db == source)
-            .map(|(_, p, v)| (p.clone(), v.clone()))
-            .collect();
+        let fields = self.cfg.todo_fields(&source);
         let clock = self.clock();
         let me = self.me.as_ref().map(|m| m.0.clone());
         let ctx = self.ctx.clone();
@@ -551,7 +730,7 @@ impl Plugin {
                     .iter()
                     .find(|p| p.kind == "title")
                     .map(|p| p.name.clone())
-                    .ok_or_else(|| ApiError { auth: false, message: "O banco não tem campo de título".into() })?;
+                    .ok_or_else(|| ApiError { auth: false, message: "O banco não tem campo de título".into(), wait: false })?;
                 let mut properties = Map::new();
                 properties.insert(title_prop, props::title_value(&text));
                 for (name, raw) in &fields {
@@ -630,7 +809,7 @@ impl Plugin {
             [first, rest @ ..] => format!("Salva em “{first}” ou em mais {} banco(s)", rest.len()),
         };
         let choices: Vec<SettingOption> = if targets.len() > 1 {
-            targets.iter().zip(&names).map(|(id, name)| SettingOption { value: id.clone(), label: name.clone() }).collect()
+            targets.iter().zip(&names).map(|(id, name)| SettingOption::new(id, name)).collect()
         } else {
             Vec::new()
         };
@@ -721,6 +900,8 @@ impl Plugin {
         if self.sources.is_none() && due {
             self.load_sources();
         }
+        // Títulos de página que ficaram faltando (o Notion pediu para esperar, por exemplo).
+        self.resolve_parents();
         if due {
             self.poll();
         }
@@ -744,6 +925,7 @@ impl Plugin {
             "open_reminders" | "count" => self.open_reminders(),
             "refresh" => {
                 self.schemas.clear();
+                self.parents.clear();
                 self.load_sources();
                 self.sync_schemas();
                 self.last_poll = None;
@@ -804,6 +986,9 @@ fn main() {
             checking: false,
             sources: None,
             sources_error: None,
+            parents: HashMap::new(),
+            parents_path: None,
+            parents_busy: false,
             schemas: HashMap::new(),
             schema_pending: HashSet::new(),
             reminders: Vec::new(),
@@ -814,8 +999,24 @@ fn main() {
         for event in rx {
             match event {
                 Event::Host(HostMsg::Init { settings, data_dir, .. }) => {
-                    p.memory_path = Some(PathBuf::from(data_dir).join("cache").join("notion.json"));
+                    p.memory_path = Some(PathBuf::from(&data_dir).join("cache").join("notion.json"));
                     p.memory = Memory::load(&p.memory_path);
+                    p.parents_path = Some(PathBuf::from(&data_dir).join("cache").join("notion-pages.json"));
+                    p.parents = p
+                        .parents_path
+                        .as_ref()
+                        .and_then(|f| std::fs::read(f).ok())
+                        .and_then(|b| serde_json::from_slice(&b).ok())
+                        .unwrap_or_default();
+                    let mut settings = settings;
+                    if let Some((banks, dropped)) = migrate_todo(&settings) {
+                        p.ctx.log(match dropped {
+                            0 => "TODO: bancos e campos extras passados para a lista nova".to_string(),
+                            n => format!("TODO: bancos e campos extras passados para a lista nova ({n} campo(s) além de {SLOTS} por banco ficaram de fora)"),
+                        });
+                        p.ctx.set_settings(json!({ "todo_banks": banks, "todo_db": "", "todo_dbs": [], "todo_fields": [] }));
+                        settings["todo_banks"] = banks;
+                    }
                     p.cfg = Settings::from(&settings);
                     match api::load_token() {
                         Some(token) => p.check_token(token, false),
@@ -832,7 +1033,92 @@ fn main() {
                 Event::Custom(Custom::Schema(id, result)) => p.on_schema(id, result),
                 Event::Custom(Custom::Pages { source, result }) => p.on_pages(source, result),
                 Event::Custom(Custom::Created { title, db, result }) => p.on_created(title, db, result),
+                Event::Custom(Custom::Parents(found)) => p.on_parents(found),
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(id: &str, title: &str, parent: Option<&str>, edited: &str) -> Source {
+        Source {
+            id: id.into(),
+            title: title.into(),
+            database_id: String::new(),
+            parent: parent.map(|p| ("page_id".to_string(), p.to_string())),
+            edited: edited.into(),
+        }
+    }
+
+    #[test]
+    fn migra_bancos_e_campos() {
+        let old = json!({
+            "todo_db": "a",
+            "todo_dbs": [{ "db": "b" }, { "db": "a" }, { "db": "" }],
+            "todo_fields": [
+                { "db": "", "property": "Status", "value": "Não iniciado" },
+                { "db": "b", "property": "Tags", "value": "casa" },
+                { "db": "a", "property": "", "value": "x" }
+            ]
+        });
+        let (banks, dropped) = migrate_todo(&old).unwrap();
+        assert_eq!(dropped, 0);
+        assert_eq!(banks, json!([
+            { "db": "a", "field1": "Status", "value1": "Não iniciado" },
+            { "db": "b", "field1": "Status", "value1": "Não iniciado", "field2": "Tags", "value2": "casa" }
+        ]));
+        // Já migrado ou sem nada: não mexe.
+        assert!(migrate_todo(&json!({ "todo_banks": [{ "db": "x" }], "todo_db": "a" })).is_none());
+        assert!(migrate_todo(&json!({ "todo_banks": [], "todo_db": "a" })).is_some());
+        assert!(migrate_todo(&json!({ "todo_banks": [], "todo_db": "", "todo_dbs": [], "todo_fields": [] })).is_none());
+        assert!(migrate_todo(&json!({})).is_none());
+        // E a lista nova vira a configuração.
+        let cfg = Settings::from(&json!({ "todo_banks": banks }));
+        assert_eq!(cfg.todo_targets(), ["a", "b"]);
+        assert_eq!(cfg.todo_fields("b"), [("Status".to_string(), "Não iniciado".to_string()), ("Tags".to_string(), "casa".to_string())]);
+        assert!(cfg.todo_fields("c").is_empty());
+    }
+
+    #[test]
+    fn bancos_com_contexto() {
+        let parents: HashMap<String, String> =
+            [("p1", "Projeto A"), ("p2", "Projeto B"), ("p3", "Casa")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let sources = vec![
+            source("1", "Cards", Some("p1"), ""),
+            source("2", "Ideias", Some("p1"), ""),
+            source("3", "Cards", Some("p2"), ""),
+            source("4", "Ideias", Some("p2"), ""),
+            source("5", "💡 Ideias", None, ""),
+            source("6", "To-dos", Some("p3"), ""),
+            source("7", "Gastos", None, "2026-03-17T10:00:00.000Z"),
+            source("8", "Gastos", Some("sem-acesso"), "2026-01-02T10:00:00.000Z"),
+        ];
+        let options = db_options(&sources, &parents);
+        let shown: Vec<(String, Option<String>, Option<String>)> =
+            options.iter().map(|o| (o.label.clone(), o.group.clone(), o.detail.clone())).collect();
+        let s = |x: &str| Some(x.to_string());
+        assert_eq!(shown, vec![
+            // Soltos (emoji não conta na ordem), depois os submenus por página.
+            ("Gastos".into(), None, s("editado em 17/03/2026")),
+            ("Gastos".into(), None, s("editado em 02/01/2026")),
+            ("💡 Ideias".into(), None, None),
+            ("To-dos".into(), None, s("Casa")),
+            ("Cards".into(), s("Projeto A"), s("Projeto A")),
+            ("Ideias".into(), s("Projeto A"), s("Projeto A")),
+            ("Cards".into(), s("Projeto B"), s("Projeto B")),
+            ("Ideias".into(), s("Projeto B"), s("Projeto B")),
+        ]);
+    }
+
+    #[test]
+    fn banco_do_item() {
+        let item = json!({ "db": " a ", "field1": "Status", "value1": "Feito", "field2": "", "value2": "x", "field3": "Tags" });
+        let bank = Bank::from(&item).unwrap();
+        assert_eq!(bank.db, "a");
+        assert_eq!(bank.fields, [("Status".to_string(), "Feito".to_string()), ("Tags".to_string(), String::new())]);
+        assert!(Bank::from(&json!({ "db": "" })).is_none());
+    }
 }

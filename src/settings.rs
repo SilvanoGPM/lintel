@@ -52,7 +52,7 @@ use crate::render::{rect, rgba, Graphics};
 use crate::textedit::{Key, TextEdit};
 use crate::tray;
 use crate::window::{self, MonitorDesc};
-use island_sdk::{json, Map, SettingDef, SettingKind, Value};
+use island_sdk::{json, Map, SettingDef, SettingKind, SettingOption, Value};
 
 // --- Medidas (DIPs) -------------------------------------------------------------------------
 
@@ -371,7 +371,7 @@ enum Pick {
     /// "Adicionar" numa lista: cria o item com o caminho escolhido.
     ListAdd { plugin: u16, setting: u16, key: String, folder: bool, filter: Option<String> },
     /// Menu de um `Select`: grava a opção escolhida no campo.
-    Select { field: Field, options: Vec<(String, String)>, current: String },
+    Select { field: Field, options: Vec<SettingOption>, current: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -725,10 +725,16 @@ fn with_labels(item: &Value, fields: &[SettingDef]) -> Value {
     let mut item = item.clone();
     for f in fields {
         if let SettingKind::Select { options, .. } = &f.kind {
-            if let Some(v) = item.get(&f.key).and_then(Value::as_str) {
-                if let Some(o) = options.iter().find(|o| o.value == v) {
-                    // "Status · status" → "Status".
+            if let Some(v) = item.get(&f.key).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                let scope = select_filter(&f.kind).and_then(|k| item.get(k)).and_then(Value::as_str).unwrap_or("");
+                let found = options.iter().find(|o| o.value == v && o.scope.as_deref() == Some(scope).filter(|s| !s.is_empty()));
+                if let Some(o) = found.or_else(|| options.iter().find(|o| o.value == v)) {
+                    // "Status · status" → "Status"; com contexto: "Cards · Projeto X".
                     let label = o.label.split(" · ").next().unwrap_or(&o.label).to_string();
+                    let label = match &o.detail {
+                        Some(d) if !d.is_empty() => format!("{label} · {d}"),
+                        _ => label,
+                    };
                     item[&f.key] = json!(label);
                 }
             }
@@ -737,8 +743,46 @@ fn with_labels(item: &Value, fields: &[SettingDef]) -> Value {
     item
 }
 
-/// Título/subtítulo de um item: o valor do campo `key` (ou um modelo com `{campo}`).
+/// Campo do qual as opções de um `Select` dependem (`filter_by`).
+fn select_filter(kind: &SettingKind) -> Option<&str> {
+    match kind {
+        SettingKind::Select { filter_by, .. } => filter_by.as_deref().filter(|k| !k.is_empty()),
+        _ => None,
+    }
+}
+
+/// O campo com só as opções que valem para o valor do campo irmão (`filter_by`): as sem
+/// `scope` e as daquele valor. Irmão vazio: todas.
+fn scoped(def: &SettingDef, siblings: &Value) -> SettingDef {
+    let mut def = def.clone();
+    let wanted = select_filter(&def.kind).and_then(|k| siblings.get(k)).and_then(Value::as_str).unwrap_or("").to_string();
+    if let SettingKind::Select { options, filter_by: Some(_), .. } = &mut def.kind {
+        if !wanted.is_empty() {
+            options.retain(|o| o.scope.as_deref().is_none_or(|s| s == wanted));
+        }
+    }
+    def
+}
+
+/// Título/subtítulo de um item: o valor do campo `key` (ou um modelo com `{campo}`). Num
+/// modelo com partes separadas por " · ", some a parte cujos campos estão todos vazios.
 fn fill_template(template: &str, item: &Value) -> String {
+    if template.contains(" · ") && template.contains('{') {
+        return template
+            .split(" · ")
+            .filter_map(|part| {
+                let filled = fill_part(part, item);
+                let keys = part.split('{').skip(1).filter_map(|r| r.split_once('}').map(|(k, _)| k));
+                let any = keys.clone().count() == 0 || keys.into_iter().any(|k| !fill_part(&format!("{{{k}}}"), item).trim().is_empty());
+                any.then_some(filled)
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+    }
+    fill_part(template, item)
+}
+
+fn fill_part(template: &str, item: &Value) -> String {
     let field = |key: &str| match item.get(key) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),
@@ -822,9 +866,12 @@ fn setting_row(field: Field, def: &SettingDef, value: &Value) -> Row {
         SettingKind::Select { options, placeholder, .. } => {
             let current = value.as_str().unwrap_or("");
             match options.iter().find(|o| o.value == current) {
-                Some(o) => Control::Dropdown(o.label.clone(), true),
+                Some(o) => Control::Dropdown(o.full_label(), true),
                 // Escolhido antes, mas a lista ainda não chegou do plugin: mostra o valor.
                 None if !current.is_empty() && options.is_empty() => Control::Dropdown("Carregando…".into(), false),
+                // Escolhido, mas fora das opções de agora (ainda carregando, ou de outro banco):
+                // mostra o valor em vez de parecer apagado.
+                None if !current.is_empty() => Control::Dropdown(current.to_string(), true),
                 None => Control::Dropdown(
                     if options.is_empty() && placeholder.is_empty() { "Nenhuma opção".into() } else { placeholder.clone() },
                     false,
@@ -840,19 +887,60 @@ fn setting_row(field: Field, def: &SettingDef, value: &Value) -> Row {
 
 /// Menu suspenso (modal) com as opções `(valor, rótulo)` na posição do cursor; devolve o
 /// valor escolhido.
-fn pick_option(owner: HWND, options: &[(String, String)], current: &str) -> Option<String> {
+/// Itens do menu de um `Select`: as opções sem grupo primeiro, depois um submenu por grupo
+/// (na ordem em que aparecem). O contexto (`detail`) vai à direita, fora dos submenus.
+fn menu_layout(options: &[SettingOption]) -> (Vec<usize>, Vec<(String, Vec<usize>)>) {
+    let mut flat = Vec::new();
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, o) in options.iter().enumerate() {
+        match o.group.as_deref().filter(|g| !g.is_empty()) {
+            None => flat.push(i),
+            Some(g) => match groups.iter_mut().find(|(name, _)| name == g) {
+                Some((_, items)) => items.push(i),
+                None => groups.push((g.to_string(), vec![i])),
+            },
+        }
+    }
+    // Um grupo só (ex.: filtrado pelo campo ao lado): sem submenu.
+    if groups.len() == 1 {
+        flat.extend(groups.remove(0).1);
+    }
+    (flat, groups)
+}
+
+fn pick_option(owner: HWND, options: &[SettingOption], current: &str) -> Option<String> {
+    // "&" marcaria um atalho no menu.
+    let text = |s: &str| HSTRING::from(s.replace('&', "&&"));
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        for (i, (value, label)) in options.iter().enumerate() {
-            let check = if value == current { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = AppendMenuW(menu, MF_STRING | check, i + 1, &HSTRING::from(label.as_str()));
+        let (flat, groups) = menu_layout(options);
+        let check = |i: usize| if options[i].value == current { MF_CHECKED } else { MF_UNCHECKED };
+        for &i in &flat {
+            let o = &options[i];
+            let label = match &o.detail {
+                Some(d) if !d.is_empty() => format!("{}\t{d}", o.label),
+                _ => o.label.clone(),
+            };
+            let _ = AppendMenuW(menu, MF_STRING | check(i), i + 1, &text(&label));
+        }
+        if !flat.is_empty() && !groups.is_empty() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        }
+        for (name, items) in &groups {
+            let Ok(sub) = CreatePopupMenu() else { continue };
+            for &i in items {
+                let _ = AppendMenuW(sub, MF_STRING | check(i), i + 1, &text(&options[i].label));
+            }
+            let mark = if items.iter().any(|&i| options[i].value == current) { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_POPUP | mark, sub.0 as usize, &text(name));
         }
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN;
         let chosen = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, owner, None).0 as usize;
+        // Destrói os submenus junto.
         let _ = DestroyMenu(menu);
-        (chosen > 0).then(|| options.get(chosen - 1).map(|(v, _)| v.clone())).flatten()
+        (chosen > 0).then(|| options.get(chosen - 1).map(|o| o.value.clone())).flatten()
     }
 }
 
@@ -2150,7 +2238,8 @@ impl Settings {
                 });
                 continue;
             }
-            rows.push(setting_row(Field::Setting(si), def, &value));
+            let siblings = Value::Object(info.values.clone());
+            rows.push(setting_row(Field::Setting(si), &scoped(def, &siblings), &value));
         }
         rows
     }
@@ -2165,7 +2254,7 @@ impl Settings {
             .enumerate()
             .map(|(fi, def)| {
                 let value = item.get(&def.key).cloned().unwrap_or_else(|| def.default_value());
-                setting_row(Field::ItemField(fi as u16), def, &value)
+                setting_row(Field::ItemField(fi as u16), &scoped(def, &item), &value)
             })
             .collect()
     }
@@ -2198,6 +2287,15 @@ impl Settings {
                 Some((def, value))
             }
             _ => None,
+        }
+    }
+
+    /// Os outros valores ao lado do campo (do plugin ou do item), para o `filter_by`.
+    fn field_siblings(&self, field: Field) -> Value {
+        let Some((_, info)) = self.page_plugin() else { return Value::Null };
+        match (field, self.page) {
+            (Field::ItemField(_), Page::PluginItem(_, si, ii)) => info.list_item(si, ii).unwrap_or(Value::Null),
+            _ => Value::Object(info.values),
         }
     }
 
@@ -2319,9 +2417,9 @@ impl Settings {
             | Hit::Cycle(field @ (Field::Setting(_) | Field::ItemField(_)), _)
             | Hit::Chip(field, _) => self.plugin_control(field, hit),
             Hit::Dropdown(field) => {
-                if let Some((SettingDef { kind: SettingKind::Select { options, .. }, .. }, value)) = self.field_def(field) {
+                let found = self.field_def(field).map(|(def, value)| (scoped(&def, &self.field_siblings(field)), value));
+                if let Some((SettingDef { kind: SettingKind::Select { options, .. }, .. }, value)) = found {
                     if !options.is_empty() {
-                        let options = options.into_iter().map(|o| (o.value, o.label)).collect();
                         let current = value.as_str().unwrap_or("").to_string();
                         self.request_pick(Pick::Select { field, options, current });
                     }
@@ -3172,5 +3270,67 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn select(filter_by: Option<&str>, options: Vec<SettingOption>) -> SettingDef {
+        SettingDef {
+            key: "field1".into(),
+            title: "Campo".into(),
+            description: String::new(),
+            kind: SettingKind::Select { options, default: String::new(), placeholder: String::new(), filter_by: filter_by.map(String::from) },
+        }
+    }
+
+    #[test]
+    fn opcoes_pelo_campo_ao_lado() {
+        let def = select(
+            Some("db"),
+            vec![
+                SettingOption::new("", "Nenhum"),
+                SettingOption::new("Status", "Status · status").scope("a").group("Tarefas"),
+                SettingOption::new("Tags", "Tags · multisseleção").scope("b").group("Cards"),
+            ],
+        );
+        let values = |d: &SettingDef| match &d.kind {
+            SettingKind::Select { options, .. } => options.iter().map(|o| o.value.clone()).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        assert_eq!(values(&scoped(&def, &json!({ "db": "a" }))), ["", "Status"]);
+        assert_eq!(values(&scoped(&def, &json!({ "db": "" }))), ["", "Status", "Tags"]);
+        // Sem filter_by: nada muda.
+        assert_eq!(values(&scoped(&select(None, vec![SettingOption::new("x", "X").scope("z")]), &json!({}))), ["x"]);
+        // No título da lista: o nome sem o tipo.
+        let item = with_labels(&json!({ "db": "a", "field1": "Status" }), std::slice::from_ref(&def));
+        assert_eq!(item["field1"], "Status");
+    }
+
+    #[test]
+    fn modelo_sem_partes_vazias() {
+        let t = "{field1} = {value1} · {field2} = {value2}";
+        assert_eq!(fill_template(t, &json!({ "field1": "Status", "value1": "Feito", "field2": "" })), "Status = Feito");
+        assert_eq!(fill_template(t, &json!({})), "");
+        assert_eq!(fill_template("db", &json!({ "db": "Cards" })), "Cards");
+        assert_eq!(fill_template("{property} = {value}", &json!({ "property": "A" })), "A = ");
+    }
+
+    #[test]
+    fn menu_com_grupos() {
+        let options = vec![
+            SettingOption::new("1", "To-dos").detail("Casa"),
+            SettingOption::new("2", "Cards").group("Projeto A"),
+            SettingOption::new("3", "Ideias").group("Projeto A"),
+            SettingOption::new("4", "Cards").group("Projeto B"),
+        ];
+        let (flat, groups) = menu_layout(&options);
+        assert_eq!(flat, [0]);
+        assert_eq!(groups, [("Projeto A".to_string(), vec![1, 2]), ("Projeto B".to_string(), vec![3])]);
+        assert_eq!(options[0].full_label(), "To-dos · Casa");
+        let (flat, groups) = menu_layout(&options[..3]);
+        assert_eq!((flat, groups.len()), (vec![0, 1, 2], 0));
     }
 }
