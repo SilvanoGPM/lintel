@@ -12,6 +12,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod tabs;
 mod usage;
 mod wsl;
 
@@ -125,6 +126,9 @@ struct Session {
     /// Sessão dentro do WSL: (distro, PID do `claude` no Linux).
     wsl: Option<(String, u32)>,
     hwnd: Option<isize>,
+    /// Processo dono do console da sessão e o título dele (o nome da aba no Windows Terminal).
+    console_pid: Option<u32>,
+    title: Option<String>,
     message: String,
     updated: Instant,
     /// Terminou (Stop) e você ainda não viu: o logo da compacta fica verde.
@@ -238,6 +242,8 @@ impl App {
         let cwd = data.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
         let pid = data.get("_claude_pid").and_then(Value::as_u64).map(|p| p as u32);
         let hwnd = data.get("_hwnd").and_then(Value::as_i64).map(|h| h as isize);
+        let console_pid = data.get("_console_pid").and_then(Value::as_u64).map(|p| p as u32);
+        let title = data.get("_title").and_then(Value::as_str).map(str::to_string).filter(|t| !t.is_empty());
         let wsl = data.get("_wsl_distro").and_then(Value::as_str).and_then(|d| {
             data.get("_wsl_pid").and_then(Value::as_u64).map(|p| (d.to_string(), p as u32))
         });
@@ -250,6 +256,8 @@ impl App {
             pid,
             wsl: wsl.clone(),
             hwnd,
+            console_pid,
+            title: title.clone(),
             message: String::new(),
             updated: Instant::now(),
             done_at: None,
@@ -263,6 +271,12 @@ impl App {
         }
         if wsl.is_some() {
             session.wsl = wsl;
+        }
+        if console_pid.is_some() {
+            session.console_pid = console_pid;
+        }
+        if title.is_some() {
+            session.title = title;
         }
         if hwnd.is_some() {
             session.hwnd = hwnd;
@@ -626,10 +640,13 @@ impl App {
         format!("{integration}{wsl} · {} processo(s) · {} sessão(ões){week}", self.process_count(), self.sessions.len())
     }
 
-    fn focus(&self, session: &str) {
-        let Some(hwnd) = self.sessions.get(session).and_then(|s| s.hwnd) else { return };
+    /// Traz o terminal da sessão para a frente e seleciona a aba dela (numa thread: a busca
+    /// das abas pode levar um instante).
+    fn focus(&self, ctx: &Ctx, session: &str) {
+        let Some(s) = self.sessions.get(session) else { return };
+        let Some(raw) = s.hwnd else { return };
         unsafe {
-            let hwnd = HWND(hwnd as *mut _);
+            let hwnd = HWND(raw as *mut _);
             if !IsWindow(Some(hwnd)).as_bool() {
                 return;
             }
@@ -638,6 +655,11 @@ impl App {
             }
             let _ = SetForegroundWindow(hwnd);
         }
+        let (console_pid, title, project, ctx) = (s.console_pid, s.title.clone(), s.project.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let note = tabs::select_session_tab(HWND(raw as *mut _), console_pid, title.as_deref());
+            ctx.log(format!("ir para {project}: {note}"));
+        });
     }
 }
 
@@ -955,7 +977,7 @@ fn main() {
                 }
                 Some(Event::Host(HostMsg::Action { id, .. })) => {
                     if let Some(session) = id.strip_prefix("focus:") {
-                        app.focus(session);
+                        app.focus(&ctx, session);
                         ctx.dismiss(&format!("claude-{session}"));
                     } else {
                         match id.as_str() {

@@ -14,7 +14,7 @@ use std::io::Read;
 use island_sdk::{json, Value};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleWindow};
+use windows::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleTitleW, GetConsoleWindow};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -235,11 +235,16 @@ fn arg_value(name: &str) -> Option<String> {
 }
 
 /// Janela de topo do terminal onde o processo `pid` roda (Windows Terminal, conhost...).
-fn terminal_window(pid: u32) -> Option<HWND> {
+fn terminal_window(pid: u32) -> Option<(HWND, String)> {
     unsafe {
         let _ = FreeConsole();
         AttachConsole(pid).ok()?;
         let console = GetConsoleWindow();
+        // O título do console é o nome da aba no Windows Terminal (o plugin usa para achar a
+        // aba certa).
+        let mut buf = [0u16; 512];
+        let len = GetConsoleTitleW(&mut buf) as usize;
+        let title = String::from_utf16_lossy(&buf[..len.min(buf.len())]);
         let _ = FreeConsole();
         if console.is_invalid() {
             return None;
@@ -247,7 +252,16 @@ fn terminal_window(pid: u32) -> Option<HWND> {
         // No Windows Terminal, a "janela do console" é um pseudo-console cujo dono é a janela
         // do terminal.
         let root = GetAncestor(console, GA_ROOTOWNER);
-        Some(if root.is_invalid() { console } else { root })
+        Some((if root.is_invalid() { console } else { root }, title))
+    }
+}
+
+/// Guarda a janela do terminal, o processo dono do console e o título dele.
+fn insert_terminal(map: &mut serde_json::Map<String, Value>, console_pid: u32) {
+    if let Some((hwnd, title)) = terminal_window(console_pid) {
+        map.insert("_hwnd".into(), json!(hwnd.0 as isize));
+        map.insert("_console_pid".into(), json!(console_pid));
+        map.insert("_title".into(), json!(title));
     }
 }
 
@@ -262,9 +276,7 @@ pub fn run_send(plugin: &str) -> ! {
         let table = process_table();
         if let Some(pid) = claude_ancestor(&table) {
             map.insert("_claude_pid".into(), json!(pid));
-            if let Some(hwnd) = terminal_window(pid) {
-                map.insert("_hwnd".into(), json!(hwnd.0 as isize));
-            }
+            insert_terminal(map, pid);
         } else if let Some(distro) = arg_value("wsl-distro") {
             // Hook do Claude dentro do WSL: o PID (do Linux) vem no comando (`$PPID`), e a
             // janela é a do `wsl.exe` do terminal.
@@ -272,8 +284,8 @@ pub fn run_send(plugin: &str) -> ! {
             if let Some(pid) = arg_value("wsl-pid").and_then(|p| p.parse::<u32>().ok()) {
                 map.insert("_wsl_pid".into(), json!(pid));
             }
-            if let Some(hwnd) = wsl_ancestor(&table).and_then(terminal_window) {
-                map.insert("_hwnd".into(), json!(hwnd.0 as isize));
+            if let Some(console) = wsl_ancestor(&table) {
+                insert_terminal(map, console);
             }
         }
     }
