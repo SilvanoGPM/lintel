@@ -44,6 +44,7 @@ const BUNDLED: &[(&str, &str)] = &[
     (include_str!("../plugins/claude/plugin.json"), include_str!("../plugins/claude/logo.svg")),
     (include_str!("../plugins/scripts/plugin.json"), include_str!("../plugins/scripts/logo.svg")),
     (include_str!("../plugins/favorites/plugin.json"), include_str!("../plugins/favorites/logo.svg")),
+    (include_str!("../plugins/notion/plugin.json"), include_str!("../plugins/notion/logo.svg")),
 ];
 
 /// Logo SVG de um plugin instalado (`logo` do manifesto, dentro da pasta dele).
@@ -95,6 +96,8 @@ pub struct Slot {
     pub settings: Map<String, Value>,
     /// Logo SVG (ou nada: usa o glifo `icon`).
     pub logo: Option<String>,
+    /// Opções de `Select` mandadas pelo plugin ("chave" ou "lista.campo").
+    pub options: std::collections::HashMap<String, Vec<island_sdk::SettingOption>>,
     proc: Option<Proc>,
     failures: u32,
     restart_at: Option<Instant>,
@@ -103,6 +106,32 @@ pub struct Slot {
 impl Slot {
     pub fn id(&self) -> &str {
         &self.manifest.id
+    }
+
+    /// Configurações do manifesto com as opções de `Select` mandadas pelo plugin.
+    pub fn settings_defs(&self) -> Vec<island_sdk::SettingDef> {
+        fn apply(def: &mut island_sdk::SettingDef, key: String, opts: &std::collections::HashMap<String, Vec<island_sdk::SettingOption>>) {
+            match &mut def.kind {
+                island_sdk::SettingKind::Select { options, .. } => {
+                    if let Some(o) = opts.get(&key) {
+                        *options = o.clone();
+                    }
+                }
+                island_sdk::SettingKind::List { fields, .. } => {
+                    for f in fields {
+                        let k = format!("{key}.{}", f.key);
+                        apply(f, k, opts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut defs = self.manifest.settings.clone();
+        for d in &mut defs {
+            let key = d.key.clone();
+            apply(d, key, &self.options);
+        }
+        defs
     }
 
     fn exe(&self) -> PathBuf {
@@ -333,6 +362,7 @@ impl Host {
                 status: String::new(),
                 settings,
                 logo,
+                options: Default::default(),
                 proc: None,
                 failures: 0,
                 restart_at: None,
@@ -526,6 +556,10 @@ impl Host {
                     changes.info = true;
                 }
                 Incoming::Msg(PluginMsg::Log { message }) => append_log(&id, &message),
+                Incoming::Msg(PluginMsg::Options { key, options }) => {
+                    self.slots[i].options.insert(key, options);
+                    changes.info = true;
+                }
                 Incoming::Exited => {
                     let slot = &mut self.slots[i];
                     let Some(mut proc) = slot.proc.take() else { continue };

@@ -55,8 +55,16 @@ dependencies = [
 name = "island-favorites"
 version = "1.0.0"
 dependencies = [
+ "island-http",
  "island-sdk",
  "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "island-http"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 
@@ -64,6 +72,16 @@ dependencies = [
 name = "island-media"
 version = "1.0.0"
 dependencies = [
+ "island-sdk",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "island-notion"
+version = "1.0.0"
+dependencies = [
+ "island-http",
  "island-sdk",
  "serde_json",
  "windows",

@@ -133,6 +133,17 @@ pub enum SettingKind {
         #[serde(default)]
         add_pick: Option<String>,
     },
+    /// Uma opção numa lista possivelmente longa (menu suspenso). As opções podem vir do
+    /// manifesto ou do plugin em tempo real ([`PluginMsg::Options`]).
+    Select {
+        #[serde(default)]
+        options: Vec<SettingOption>,
+        #[serde(default)]
+        default: String,
+        /// Texto quando nada está escolhido.
+        #[serde(default)]
+        placeholder: String,
+    },
     /// Botão que manda `Action { id: key }` ao plugin. Com `pick`, abre antes um seletor e
     /// manda o caminho escolhido em `value`.
     Button {
@@ -156,7 +167,7 @@ impl SettingDef {
         match &self.kind {
             SettingKind::Toggle { default } => json!(default),
             SettingKind::Slider { default, .. } => json!(default),
-            SettingKind::Choice { default, .. } => json!(default),
+            SettingKind::Choice { default, .. } | SettingKind::Select { default, .. } => json!(default),
             SettingKind::Multi { default, .. } => json!(default),
             SettingKind::Text { default, .. } | SettingKind::Path { default, .. } => json!(default),
             SettingKind::List { .. } => json!([]),
@@ -230,6 +241,9 @@ pub enum PluginMsg {
     SetSettings { settings: Value },
     /// Uma linha de status mostrada na página de configurações do plugin.
     Status { text: String },
+    /// Opções de uma configuração `Select` (ex.: bancos de dados da conta). `key` é a chave
+    /// da configuração ou, num campo de lista, "lista.campo".
+    Options { key: String, options: Vec<SettingOption> },
     Log { message: String },
 }
 
@@ -286,6 +300,14 @@ pub struct Command {
     /// Pede Enter duas vezes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub confirm: bool,
+    /// Recebe um texto: escolhido na paleta, abre um campo com este placeholder, e o Enter
+    /// manda `Action { id, value: "<texto>" }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// Com `input`: destinos para escolher depois de digitar (uma linha por opção na paleta,
+    /// a primeira selecionada). O Enter manda `value: { "text": "...", "choice": "<value>" }`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<SettingOption>,
     /// Importante para o usuário (ex.: script ou favorito fixado): a paleta o põe à frente.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
@@ -300,6 +322,8 @@ impl Command {
             icon: String::new(),
             keywords: Vec::new(),
             confirm: false,
+            input: None,
+            choices: Vec::new(),
             pinned: false,
         }
     }
@@ -321,6 +345,16 @@ impl Command {
     }
     pub fn pinned(mut self, on: bool) -> Self {
         self.pinned = on;
+        self
+    }
+    /// Comando que recebe um texto digitado na paleta (placeholder do campo).
+    pub fn input(mut self, placeholder: impl Into<String>) -> Self {
+        self.input = Some(placeholder.into());
+        self
+    }
+    /// Destinos do texto (ver [`Command::choices`]).
+    pub fn choices(mut self, choices: Vec<SettingOption>) -> Self {
+        self.choices = choices;
         self
     }
 }
@@ -721,6 +755,9 @@ impl Ctx {
     }
     pub fn status(&self, text: impl Into<String>) {
         self.send(&PluginMsg::Status { text: text.into() });
+    }
+    pub fn options(&self, key: &str, options: Vec<SettingOption>) {
+        self.send(&PluginMsg::Options { key: key.into(), options });
     }
     pub fn set_settings(&self, settings: Value) {
         self.send(&PluginMsg::SetSettings { settings });

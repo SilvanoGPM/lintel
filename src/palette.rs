@@ -63,6 +63,8 @@ const EAR: f32 = 12.0;
 /// Folga em volta da forma (a mola passa um pouco do tamanho final).
 const MARGIN: f32 = 10.0;
 const INPUT_X: f32 = 54.0;
+/// Espaço entre o chip do modo argumento e o texto.
+const CHIP_GAP: f32 = 10.0;
 const ROW_X: f32 = 10.0;
 
 const SPRING_OPEN: Spring = Spring { response_s: 0.42, damping: 0.8 };
@@ -88,6 +90,8 @@ enum Icon {
 #[derive(Clone, Debug)]
 enum Act {
     Plugin { plugin: String, command: String },
+    /// Comando de plugin com o texto digitado no modo argumento.
+    PluginArg { plugin: String, command: String, text: String, choice: Option<String> },
     Core(&'static str),
     Settings(String),
     App(String),
@@ -112,6 +116,56 @@ struct Item {
     dynamic: bool,
     /// Marcado como importante pelo plugin (script/favorito fixado).
     pinned: bool,
+    /// Recebe um texto: o Enter abre o modo argumento com este placeholder.
+    input: Option<String>,
+    /// Destinos do texto (valor, rótulo).
+    choices: Vec<(String, String)>,
+}
+
+/// Modo argumento: a paleta pede o texto de um comando ("Inserir TODO rápido").
+#[derive(Clone, Debug)]
+struct ArgMode {
+    plugin: String,
+    command: String,
+    title: String,
+    glyph: String,
+    placeholder: String,
+    choices: Vec<(String, String)>,
+    /// Busca de antes, para o Esc voltar a ela.
+    query: String,
+}
+
+impl ArgMode {
+    /// Linhas da lista no modo argumento: uma só, ou uma por destino.
+    fn items(&self, text: &str) -> Vec<Item> {
+        let text = text.trim();
+        let make = |choice: Option<&(String, String)>| {
+            let mut item = Item::new(
+                format!("arg:{}:{}:{}", self.plugin, self.command, choice.map(|c| c.0.as_str()).unwrap_or("")),
+                if text.is_empty() { self.title.clone() } else { text.to_string() },
+                choice.map(|c| c.1.as_str()).unwrap_or(""),
+                &self.glyph,
+                Act::PluginArg {
+                    plugin: self.plugin.clone(),
+                    command: self.command.clone(),
+                    text: text.to_string(),
+                    choice: choice.map(|c| c.0.clone()),
+                },
+            );
+            item.subtitle = match (text.is_empty(), choice) {
+                (true, _) => "Digite o texto e pressione Enter".into(),
+                (false, Some(c)) => format!("{} em {}", self.title, c.1),
+                (false, None) => self.title.clone(),
+            };
+            item.dynamic = true;
+            item
+        };
+        if self.choices.is_empty() {
+            vec![make(None)]
+        } else {
+            self.choices.iter().map(|c| make(Some(c))).collect()
+        }
+    }
 }
 
 impl Item {
@@ -127,6 +181,8 @@ impl Item {
             confirm: false,
             dynamic: false,
             pinned: false,
+            input: None,
+            choices: Vec::new(),
         }
     }
     fn sub(mut self, s: impl Into<String>) -> Self {
@@ -749,6 +805,7 @@ struct Fonts {
     kind: IDWriteTextFormat,
     icon: IDWriteTextFormat,
     search_icon: IDWriteTextFormat,
+    chip_icon: IDWriteTextFormat,
     footer: IDWriteTextFormat,
 }
 
@@ -776,6 +833,8 @@ struct Palette {
     confirm: Option<String>,
     mru: HashMap<String, (u32, u64)>,
     input_scroll: f32,
+    /// Modo argumento (comando que recebe texto).
+    arg: Option<ArgMode>,
     closing: bool,
     height: f32,
     last_mouse: (i32, i32),
@@ -901,6 +960,8 @@ fn plugin_items() -> Vec<Item> {
             item.keywords = cmd.keywords;
             item.confirm = cmd.confirm;
             item.pinned = cmd.pinned;
+            item.input = cmd.input;
+            item.choices = cmd.choices.into_iter().map(|c| (c.value, c.label)).collect();
             item
         })
         .collect()
@@ -1087,6 +1148,7 @@ fn create() -> Result<()> {
             confirm: None,
             mru: load_mru(),
             input_scroll: 0.0,
+            arg: None,
             closing: false,
             height: INPUT_H + FOOTER_H,
             last_mouse: (i32::MIN, i32::MIN),
@@ -1125,6 +1187,7 @@ fn make_fonts(g: &Graphics) -> Result<Fonts> {
         kind: g.text_format(text, 12.0, n, trail)?,
         icon: g.text_format(icons, 18.0, n, center)?,
         search_icon: g.text_format(icons, 18.0, n, center)?,
+        chip_icon: g.text_format(icons, 14.0, n, center)?,
         footer: g.text_format(text, 11.5, n, lead)?,
     };
     unsafe {
@@ -1140,6 +1203,7 @@ fn make_fonts(g: &Graphics) -> Result<Fonts> {
         }
         fonts.icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         fonts.search_icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+        fonts.chip_icon.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
     }
     Ok(fonts)
 }
@@ -1180,6 +1244,17 @@ impl Palette {
     }
 
     fn search(&mut self) {
+        if let Some(arg) = &self.arg {
+            // Mantém o destino escolhido enquanto digita.
+            let keep = if self.results.len() > 1 { self.selected.min(arg.choices.len().saturating_sub(1)) } else { 0 };
+            self.results = arg.items(&self.edit.text);
+            self.selected = keep.min(self.results.len().saturating_sub(1));
+            self.top = 0;
+            self.confirm = None;
+            self.redraw();
+            self.animate_size();
+            return;
+        }
         let query = self.edit.text.trim().to_string();
         let tokens: Vec<String> = fold(&query).split_whitespace().map(String::from).collect();
         let (top, bottom) = dynamic_items(&query);
@@ -1393,17 +1468,30 @@ impl Palette {
             }
         };
 
-        // Campo de busca.
+        // Campo de busca (no modo argumento: chip do comando + o texto dele).
         text(&self.fonts.search_icon, "\u{E721}", rect(16.0, 0.0, 28.0, INPUT_H), rgba(255, 255, 255, 0.6));
-        let input_w = W - INPUT_X - 20.0;
+        let input_x = self.input_x();
+        if let Some(arg) = &self.arg {
+            let chip_w = input_x - INPUT_X - CHIP_GAP;
+            let chip = rect(INPUT_X - 6.0, (INPUT_H - 30.0) / 2.0, chip_w, 30.0);
+            unsafe {
+                brush.SetColor(&rgba(0x4C, 0x8D, 0xFF, 0.22));
+                dc.FillRoundedRectangle(
+                    &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: chip, radiusX: 8.0, radiusY: 8.0 },
+                    &brush,
+                );
+            }
+            text(&self.fonts.chip_icon, &glyph_text(&arg.glyph), rect(chip.left + 6.0, chip.top, 22.0, 30.0), rgba(0xB8, 0xD0, 0xFF, 1.0));
+            text(&self.fonts.title, &arg.title, rect(chip.left + 32.0, chip.top, chip_w - 40.0, 30.0), rgba(0xDD, 0xE8, 0xFF, 1.0));
+        }
+        let input_w = W - input_x - 20.0;
         if self.edit.text.is_empty() {
-            text(
-                &self.fonts.input,
-                "Pesquisar apps, comandos, configurações…",
-                rect(INPUT_X, 0.0, input_w, INPUT_H),
-                rgba(255, 255, 255, 0.38),
-            );
-            caret_x.set(INPUT_X);
+            let placeholder = match &self.arg {
+                Some(arg) => arg.placeholder.as_str(),
+                None => "Pesquisar apps, comandos, configurações…",
+            };
+            text(&self.fonts.input, placeholder, rect(input_x, 0.0, input_w, INPUT_H), rgba(255, 255, 255, 0.38));
+            caret_x.set(input_x);
         } else {
             let layout = self.g.text_layout(&self.fonts.input, &self.edit.text, 10_000.0, INPUT_H, false)?;
             let pos = |index: u32| -> f32 {
@@ -1421,9 +1509,9 @@ impl Palette {
             } else if cx < self.input_scroll {
                 self.input_scroll = cx;
             }
-            let x0 = INPUT_X - self.input_scroll;
+            let x0 = input_x - self.input_scroll;
             unsafe {
-                dc.PushAxisAlignedClip(&rect(INPUT_X - 2.0, 0.0, input_w + 4.0, INPUT_H), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+                dc.PushAxisAlignedClip(&rect(input_x - 2.0, 0.0, input_w + 4.0, INPUT_H), windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
             }
             if let Some((a, b)) = self.edit.selection_utf16() {
                 let (xa, xb) = (pos(a), pos(b));
@@ -1506,7 +1594,9 @@ impl Palette {
             brush.SetColor(&rgba(255, 255, 255, 0.06));
             dc.FillRectangle(&rect(16.0, fy, W - 32.0, 1.0), &brush);
         }
-        let hint = if self.results.is_empty() {
+        let hint = if let Some(arg) = &self.arg {
+            if arg.choices.len() > 1 { "↑↓ escolher destino   ↵ enviar   Esc voltar" } else { "↵ enviar   Esc voltar" }.to_string()
+        } else if self.results.is_empty() {
             "Nada encontrado".to_string()
         } else {
             let action = match self.results.get(self.selected).map(|i| &i.act) {
@@ -1524,6 +1614,47 @@ impl Palette {
             text(&self.fonts.footer, &count, rect(W - 20.0 - cw, fy, cw, FOOTER_H), rgba(255, 255, 255, 0.35));
         }
         Ok(())
+    }
+
+    /// Onde o texto digitado começa (depois do chip no modo argumento).
+    fn input_x(&self) -> f32 {
+        match &self.arg {
+            Some(arg) => INPUT_X + (self.g.measure(&self.fonts.title, &arg.title) + 46.0).ceil().min(260.0) + CHIP_GAP,
+            None => INPUT_X,
+        }
+    }
+
+    /// Entra no modo argumento de um comando que recebe texto.
+    fn enter_arg(&mut self, item: &Item) {
+        let (Act::Plugin { plugin, command }, Some(placeholder)) = (&item.act, &item.input) else { return };
+        let glyph = match &item.icon {
+            Icon::Glyph(g) => g.clone(),
+            _ => "E710".into(),
+        };
+        self.arg = Some(ArgMode {
+            plugin: plugin.clone(),
+            command: command.clone(),
+            title: item.title.clone(),
+            glyph,
+            placeholder: placeholder.clone(),
+            choices: item.choices.clone(),
+            query: self.edit.text.clone(),
+        });
+        self.results.clear();
+        self.edit.clear();
+        self.input_scroll = 0.0;
+        self.search();
+    }
+
+    /// Sai do modo argumento e volta à busca de antes.
+    fn leave_arg(&mut self) {
+        let Some(arg) = self.arg.take() else { return };
+        self.edit.clear();
+        for unit in arg.query.encode_utf16() {
+            self.edit.on_char(unit);
+        }
+        self.input_scroll = 0.0;
+        self.search();
     }
 
     fn body_x(&self) -> f32 {
@@ -1583,6 +1714,13 @@ impl Palette {
             entry.0 += 1;
             entry.1 = now_s();
         }
+        if item.input.is_some() && self.arg.is_none() {
+            self.enter_arg(&item);
+            return;
+        }
+        if matches!(&item.act, Act::PluginArg { text, .. } if text.is_empty()) {
+            return;
+        }
         let hwnd = self.hwnd;
         // Copiar acontece com a paleta ainda dona da área de transferência.
         if let Act::Copy(text) = &item.act {
@@ -1621,6 +1759,13 @@ fn run_hidden(exe: &str, args: &[&str]) {
 fn run_act(act: Act) {
     match act {
         Act::Plugin { plugin, command } => window::dispatch_action(&plugin, &command, serde_json::Value::Null),
+        Act::PluginArg { plugin, command, text, choice } => {
+            let value = match choice {
+                Some(choice) => serde_json::json!({ "text": text, "choice": choice }),
+                None => serde_json::Value::String(text),
+            };
+            window::dispatch_action(&plugin, &command, value)
+        }
         Act::Core(cmd) => match cmd {
             "toggle" => window::toggle_island(),
             "install" => crate::settings::install_plugin_dialog(),
@@ -1673,6 +1818,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     return true;
                 }
                 match vk {
+                    VK_ESCAPE if p.arg.is_some() => p.leave_arg(),
+                    VK_BACK if p.arg.is_some() && p.edit.text.is_empty() => p.leave_arg(),
                     VK_ESCAPE => {
                         if p.edit.text.is_empty() {
                             // Aberta pela ilha: a ilha volta já (pega o foco enquanto a
@@ -1721,6 +1868,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSEMOVE => {
             let (x, y) = ((lparam.0 & 0xFFFF) as i16 as i32, ((lparam.0 >> 16) & 0xFFFF) as i16 as i32);
             with_palette(|p| {
+                // Testes automatizados: o mouse de quem usa o PC não mexe na seleção.
+                if test_noactivate() {
+                    return;
+                }
                 // Só segue o mouse se ele mexeu de verdade (não quando a lista rola sob ele).
                 if std::mem::replace(&mut p.last_mouse, (x, y)) == (x, y) {
                     return;
@@ -1823,6 +1974,32 @@ mod tests {
         let mut old = vec![1, 2, 3, 0];
         super::premultiply(&mut old);
         assert_eq!(old, vec![1, 2, 3, 255]);
+    }
+
+    #[test]
+    fn modo_argumento() {
+        let mut arg = super::ArgMode {
+            plugin: "notion".into(),
+            command: "todo".into(),
+            title: "Inserir TODO rápido".into(),
+            glyph: "E710".into(),
+            placeholder: "O que precisa fazer?".into(),
+            choices: Vec::new(),
+            query: "todo".into(),
+        };
+        // Sem texto: uma linha de instrução, que não envia nada.
+        let items = arg.items("  ");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Inserir TODO rápido");
+        assert!(matches!(&items[0].act, super::Act::PluginArg { text, choice: None, .. } if text.is_empty()));
+        // Com texto e destinos: uma linha por banco, na ordem (o padrão primeiro).
+        arg.choices = vec![("geral".into(), "To-dos".into()), ("dev".into(), "Dev Dynamic Island".into())];
+        let items = arg.items(" pagar conta ");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].title, "pagar conta");
+        assert_eq!(items[1].subtitle, "Inserir TODO rápido em Dev Dynamic Island");
+        assert!(items.iter().all(|i| i.dynamic));
+        assert!(matches!(&items[1].act, super::Act::PluginArg { text, choice: Some(c), .. } if text == "pagar conta" && c == "dev"));
     }
 
     use super::*;

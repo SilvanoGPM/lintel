@@ -1,0 +1,8 @@
+[package]
+name = "island-http"
+version = "0.1.0"
+edition = "2021"
+description = "Cliente HTTP mínimo (WinHTTP) para os plugins da Dynamic Island"
+
+[dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp"] }

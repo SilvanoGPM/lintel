@@ -48,6 +48,8 @@ Uma caixa de busca no topo da tela (estilo Raycast/PowerToys Run). Busca aproxim
 
 ↑↓ navegam, Enter executa, Esc fecha (aberta pela lupa da ilha expandida, o Esc volta para a ilha). Ações marcadas com "pedir confirmação" precisam de Enter duas vezes.
 
+**Comandos que recebem texto** (ex.: "Inserir TODO rápido"): o Enter abre um campo com o nome do comando num chip à esquerda; digite e aperte Enter para enviar. Quando o comando tem destinos (bancos do Notion, por exemplo), aparece uma linha por destino, com o padrão primeiro: ↓ e Enter escolhe outro. Esc, ou Backspace com o campo vazio, volta para a busca.
+
 **Ordem:** sem nada digitado, os mais usados vêm primeiro (uso recente e frequente), depois os fixados pelos plugins (scripts e favoritos marcados "na ilha expandida"). Buscando, o uso só empurra para cima o que já casa bem com o texto, para um acerto fraco não passar na frente de um bom. A lista se atualiza sozinha quando os plugins mudam os comandos deles, sem tirar a seleção do item em que você está.
 
 ## Teclado na ilha
@@ -63,7 +65,7 @@ Aberta pelo atalho, a ilha pega o teclado (como a paleta) e o devolve para a jan
 
 Cada plugin é uma pasta com um `plugin.json` (manifesto) e um executável. A ilha inicia o executável e conversa com ele por **JSON, uma mensagem por linha, em stdin/stdout**. Se um plugin fechar sozinho, a ilha continua de pé e o reinicia com espera crescente; depois de várias falhas seguidas, ele fica parado com o motivo na página dele. Os plugins ficam num Job Object: fechando a ilha, eles fecham juntos.
 
-- **Embutidos:** os 5 abaixo, ao lado do `dynamic-island.exe`.
+- **Embutidos:** os 6 abaixo, ao lado do `dynamic-island.exe`.
 - **Instalados:** `%APPDATA%\dynamic-island\plugins\<id>\`. Instale em Configurações › Plugins › "Instalar…" (escolha a pasta do plugin; ela é copiada) ou copie a pasta à mão. Um instalado com o mesmo id de um embutido o substitui.
 - **Configurações de cada plugin:** `%APPDATA%\dynamic-island\plugin-data\<id>.json`. A página de cada plugin nas configurações é gerada a partir do manifesto.
 - **Logs:** `%APPDATA%\dynamic-island\logs\<id>.log` (botão "Ver log" na página do plugin).
@@ -77,6 +79,7 @@ Cada plugin é uma pasta com um `plugin.json` (manifesto) e um executável. A il
 | **Scripts** (`scripts`) | Roda `.bat`, `.cmd`, `.ps1` e `.exe` pela paleta ou por botões na ilha expandida, cada um num console próprio escondido (ou visível, se você marcar), então `timeout`, `pause` e `choice` funcionam como num duplo clique. Mostra um indicador enquanto roda e avisa quando termina (ou falha, com o código de saída). Importa scripts do Raycast (lê os metadados `@raycast.*`). Scripts com "pedir confirmação" precisam de dois cliques na ilha: o primeiro vira "Rodar …?" por 3 s. |
 | **Claude Code** (`claude`) | A ilha aparece sozinha quando o Claude pede permissão, espera você ou termina uma tarefa (com o tempo da tarefa e o começo da resposta), com o ícone do Claude à direita. Clicar no aviso traz o terminal daquela sessão para a frente. A ilha expandida lista as sessões ativas (trabalhando / pedindo permissão / esperando) e quantos processos `claude` estão rodando. Instala os hooks com um clique, com backup do `settings.json`. |
 | **Favoritos** (`favorites`) | Pastas do Windows e do WSL (`\\wsl.localhost\Ubuntu\...` ou `/home/...`) para abrir no Explorer, VS Code, Zed, Cursor ou Windows Terminal. No WSL, editores e terminal abrem **dentro** da distribuição (VS Code Remote, `zed --wsl`, `wsl.exe --cd`). **Links**, como os favoritos do navegador: o título e o ícone vêm do próprio site (WinHTTP, sem serviço de terceiros; ícones em `cache\favicons`), o título pode ser editado, e os fixados viram uma barra de atalhos na ilha expandida. "Favoritos: adicionar link copiado" na paleta salva o endereço da área de transferência. |
+| **Notion** (`notion`) | Conecta com um **token pessoal** (Configurações › Plugins › Notion: "Criar token…", copie, "Colar token"); ele fica no Gerenciador de Credenciais do Windows (`dynamic-island:notion`), nunca em arquivo ou log. **Lembretes:** como a API não dá acesso às notificações do Notion, o plugin lê um banco seu (título + data) a cada poucos minutos e a ilha desce com o lembrete quando a data chega (datas sem hora usam o horário configurado; dá para avisar minutos antes). A ilha compacta mostra quantos venceram e você ainda não viu; clicar abre o banco e zera o contador. **Inserir TODO rápido** (paleta): digite e Enter salva no banco padrão; os "outros bancos" aparecem como destinos para escolher na hora. Campos extras com valor fixo por banco (ou para todos), com `{hoje}`, `{amanhã}`, `{agora}` e `{eu}`. Depois de criar, a ilha avisa e clicar abre a página (no app do Notion, se instalado). |
 
 ### Integração com o Claude Code
 
@@ -107,7 +110,7 @@ Os hooks ficam em `~/.claude/settings.json` e chamam `dynamic-island.exe --send 
 }
 ```
 
-Tipos de configuração: `toggle`, `slider` (`min`, `max`, `step`, `unit`), `choice` (`options`), `multi` (`options`; vira chips), `text` (`placeholder`), `path` (`folder`, `filter` "Nome|*.a;*.b"), `list` (`fields`, `item_title`, `item_subtitle`, `add_label`, `add_pick`) e `button` (`label`, `pick: "folder" | "file"`; manda uma `Action` ao plugin).
+Tipos de configuração: `toggle`, `slider` (`min`, `max`, `step`, `unit`), `choice` (`options`), `multi` (`options`; vira chips), `text` (`placeholder`), `path` (`folder`, `filter` "Nome|*.a;*.b"), `list` (`fields`, `item_title`, `item_subtitle`, `add_label`, `add_pick`), `select` (menu suspenso, `options`, `placeholder`; as opções podem vir do plugin em tempo real com `Options`) e `button` (`label`, `pick: "folder" | "file"`; manda uma `Action` ao plugin).
 
 3. No código:
 
@@ -137,7 +140,7 @@ fn main() {
 
 **Da ilha para o plugin:** `Init` (configurações, id, pasta de dados), `Settings` (mudaram), `Island` (escondida/compacta/expandida), `Action` (botão, comando da paleta, botão das configurações), `Primary` (clique na ilha compacta), `External` (dados de `--send`), `Shutdown`.
 
-**Do plugin para a ilha:** `View` (conteúdo da ilha compacta, seção da expandida, prioridade, "quero ficar visível"), `Commands` (itens da paleta), `Alert` / `Dismiss` (avisos que fazem a ilha descer), `SetSettings` (salvar configurações), `Status` (linha na página do plugin), `Log`.
+**Do plugin para a ilha:** `View` (conteúdo da ilha compacta, seção da expandida, prioridade, "quero ficar visível"), `Commands` (itens da paleta; com `input` o comando recebe um texto, e com `choices` também um destino: `value` chega como `{ "text", "choice" }`), `Alert` / `Dismiss` (avisos que fazem a ilha descer), `SetSettings` (salvar configurações), `Options` (opções de um `select`, por chave ou "lista.campo"), `Status` (linha na página do plugin), `Log`.
 
 `icon` é o glifo usado na paleta; `logo` (opcional) é um SVG na pasta do plugin, mostrado nas configurações (lista de plugins e cabeçalho da página dele).
 
@@ -204,6 +207,7 @@ src/compositor.rs   molas e helpers do compositor
 src/render.rs       D3D11 → D2D → superfícies de composição; texto e imagens
 src/textedit.rs     caixa de texto (paleta e configurações)
 crates/island-sdk/  SDK dos plugins (protocolo, nós de UI, loop de eventos)
-plugins/*/          plugins embutidos (media, sysmon, scripts, claude, favorites)
+crates/island-http/ cliente HTTP mínimo (WinHTTP) para os plugins
+plugins/*/          plugins embutidos (media, sysmon, scripts, claude, favorites, notion)
 examples/           player de teste
 ```

@@ -6,6 +6,7 @@ description = "Plugin de pastas favoritas da Dynamic Island (Windows e WSL; Expl
 
 [dependencies]
 island-sdk = { workspace = true }
+island-http = { workspace = true }
 serde_json = { workspace = true }
 windows = { version = "0.61", features = [
     "Win32_Foundation",

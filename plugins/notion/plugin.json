@@ -1,0 +1,38 @@
+{
+  "id": "notion",
+  "name": "Notion",
+  "description": "Lembretes de um banco do Notion (a ilha avisa quando a data chega e conta os que você ainda não viu) e “Inserir TODO rápido” pela paleta.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-notion.exe",
+  "icon": "E8F1",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "create_token", "title": "Token pessoal", "description": "Abre a página do Notion onde você cria um token (ele age como você e vale por até 1 ano).", "type": "button", "label": "Criar token…" },
+    { "key": "paste_token", "title": "Conectar", "description": "Copie o token e clique aqui. Ele fica guardado no Gerenciador de Credenciais do Windows.", "type": "button", "label": "Colar token" },
+    { "key": "disconnect", "title": "Desconectar", "description": "Apaga o token deste computador.", "type": "button", "label": "Desconectar" },
+
+    { "key": "reminder_db", "title": "Lembretes: banco", "description": "O banco onde você anota o título e a data para lembrar.", "type": "select", "placeholder": "Escolher banco…" },
+    { "key": "reminder_date", "title": "Lembretes: campo de data", "type": "select", "placeholder": "Escolher campo…" },
+    { "key": "done_prop", "title": "Lembretes: campo de concluído", "description": "Caixa ou status: o que estiver concluído não avisa nem conta.", "type": "select", "placeholder": "Nenhum (mostra todos)" },
+    { "key": "default_time", "title": "Horário das datas sem hora", "description": "Uma data sem horário avisa neste horário.", "type": "text", "default": "09:00", "placeholder": "09:00" },
+    { "key": "notify_before", "title": "Avisar antes", "type": "slider", "min": 0, "max": 60, "step": 5, "default": 0, "unit": " min", "min_label": "Na hora" },
+    { "key": "alerts", "title": "Aviso na ilha", "description": "A ilha desce com o lembrete quando a data chega.", "type": "toggle", "default": true },
+    { "key": "window_days", "title": "Vencidos dos últimos", "description": "Lembretes vencidos que ainda contam na ilha compacta.", "type": "slider", "min": 1, "max": 30, "step": 1, "default": 7, "unit": " dias" },
+    { "key": "poll_min", "title": "Atualizar a cada", "type": "slider", "min": 1, "max": 15, "step": 1, "default": 2, "unit": " min" },
+
+    { "key": "todo_db", "title": "TODO: banco padrão", "description": "Onde o “Inserir TODO rápido” salva quando você só aperta Enter.", "type": "select", "placeholder": "Escolher banco…" },
+    { "key": "todo_dbs", "title": "TODO: outros bancos", "description": "Depois de digitar o TODO, a paleta mostra o padrão e estes: ↓ e Enter escolhe outro.", "type": "list", "item_title": "db", "add_label": "Adicionar banco",
+      "fields": [
+        { "key": "db", "title": "Banco", "type": "select", "placeholder": "Escolher banco…" }
+      ] },
+    { "key": "todo_fields", "title": "TODO: campos extras", "description": "Valores fixos em cada TODO novo. Use {hoje}, {amanhã}, {agora} e {eu}.", "type": "list", "item_title": "{property} = {value}", "item_subtitle": "db", "add_label": "Adicionar campo",
+      "fields": [
+        { "key": "db", "title": "Banco", "description": "Em qual banco o campo vale (os status de cada banco são diferentes).", "type": "select", "placeholder": "Todos os bancos" },
+        { "key": "property", "title": "Campo", "type": "select", "placeholder": "Escolher campo…" },
+        { "key": "value", "title": "Valor", "description": "Ex.: Não iniciado · casa, urgente · {hoje} · sim · {eu}", "type": "text" }
+      ] },
+    { "key": "todo_alert", "title": "Avisar ao criar", "description": "A ilha mostra “TODO criado”, e clicar abre a página.", "type": "toggle", "default": true },
+    { "key": "open_in_app", "title": "Abrir no app do Notion", "description": "Se o app estiver instalado; senão, no navegador.", "type": "toggle", "default": true }
+  ]
+}

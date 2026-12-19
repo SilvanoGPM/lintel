@@ -101,6 +101,7 @@ const TIMER_RESET_CONFIRM: usize = 2;
 // Glifos da Segoe Fluent Icons / Segoe MDL2 Assets.
 const GLYPH_CHEVRON_LEFT: &str = "\u{E76B}";
 const GLYPH_CHEVRON_RIGHT: &str = "\u{E76C}";
+const GLYPH_CHEVRON_DOWN: &str = "\u{E70D}";
 
 // --- Páginas e campos -----------------------------------------------------------------------
 
@@ -345,6 +346,8 @@ enum Pick {
     Action { plugin: String, key: String, folder: bool },
     /// "Adicionar" numa lista: cria o item com o caminho escolhido.
     ListAdd { plugin: u16, setting: u16, key: String, folder: bool, filter: Option<String> },
+    /// Menu de um `Select`: grava a opção escolhida no campo.
+    Select { field: Field, options: Vec<(String, String)>, current: String },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -361,6 +364,8 @@ enum Control {
     Slider(SliderSpec, String),
     Segments(Vec<String>, usize),
     Cycle(String),
+    /// Menu suspenso (valor atual; vazio = placeholder em cinza).
+    Dropdown(String, bool),
     Button(String),
     /// Vários botões (da direita para a esquerda na ordem inversa).
     Buttons(Vec<(String, Field)>),
@@ -393,6 +398,7 @@ enum Hit {
     Slider(Field),
     Segment(Field, usize),
     Cycle(Field, i32),
+    Dropdown(Field),
     Button(Field),
     HotkeyChange(HotkeyKind),
     HotkeyClear(HotkeyKind),
@@ -675,12 +681,30 @@ fn plugin_infos() -> Vec<PluginInfo> {
                 enabled: config.plugin_enabled(s.id()),
                 state: s.state,
                 status: s.status.clone(),
-                defs: s.manifest.settings.clone(),
+                defs: s.settings_defs(),
                 values: s.settings.clone(),
             })
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// Item com os valores dos campos `Select` trocados pelo rótulo da opção (o id de um banco
+/// vira o nome dele no título da lista).
+fn with_labels(item: &Value, fields: &[SettingDef]) -> Value {
+    let mut item = item.clone();
+    for f in fields {
+        if let SettingKind::Select { options, .. } = &f.kind {
+            if let Some(v) = item.get(&f.key).and_then(Value::as_str) {
+                if let Some(o) = options.iter().find(|o| o.value == v) {
+                    // "Status · status" → "Status".
+                    let label = o.label.split(" · ").next().unwrap_or(&o.label).to_string();
+                    item[&f.key] = json!(label);
+                }
+            }
+        }
+    }
+    item
 }
 
 /// Título/subtítulo de um item: o valor do campo `key` (ou um modelo com `{campo}`).
@@ -765,10 +789,40 @@ fn setting_row(field: Field, def: &SettingDef, value: &Value) -> Row {
             placeholder: if *folder { "Nenhuma pasta".into() } else { "Nenhum arquivo".into() },
             browse: true,
         },
+        SettingKind::Select { options, placeholder, .. } => {
+            let current = value.as_str().unwrap_or("");
+            match options.iter().find(|o| o.value == current) {
+                Some(o) => Control::Dropdown(o.label.clone(), true),
+                // Escolhido antes, mas a lista ainda não chegou do plugin: mostra o valor.
+                None if !current.is_empty() && options.is_empty() => Control::Dropdown("Carregando…".into(), false),
+                None => Control::Dropdown(
+                    if options.is_empty() && placeholder.is_empty() { "Nenhuma opção".into() } else { placeholder.clone() },
+                    false,
+                ),
+            }
+        }
         SettingKind::Button { label, .. } => Control::Button(label.clone()),
         SettingKind::List { .. } => Control::None,
     };
     Row { field, title: def.title.clone(), desc: def.description.clone(), warn: false, control, enabled: true }
+}
+
+/// Menu suspenso (modal) com as opções `(valor, rótulo)` na posição do cursor; devolve o
+/// valor escolhido.
+fn pick_option(owner: HWND, options: &[(String, String)], current: &str) -> Option<String> {
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for (i, (value, label)) in options.iter().enumerate() {
+            let check = if value == current { MF_CHECKED } else { MF_UNCHECKED };
+            let _ = AppendMenuW(menu, MF_STRING | check, i + 1, &HSTRING::from(label.as_str()));
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN;
+        let chosen = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, owner, None).0 as usize;
+        let _ = DestroyMenu(menu);
+        (chosen > 0).then(|| options.get(chosen - 1).map(|(v, _)| v.clone())).flatten()
+    }
 }
 
 fn shell_open(target: &str) {
@@ -1319,7 +1373,9 @@ impl Settings {
                 let item = info.list_item(si, ii);
                 let title = def
                     .and_then(|d| match &d.kind {
-                        SettingKind::List { item_title, .. } => item.as_ref().map(|v| fill_template(item_title, v)),
+                        SettingKind::List { item_title, fields, .. } => {
+                            item.as_ref().map(|v| fill_template(item_title, &with_labels(v, fields)))
+                        }
                         _ => None,
                     })
                     .filter(|t| !t.trim().is_empty())
@@ -1436,6 +1492,7 @@ impl Settings {
                 self.paint_segments(p, row.field, options, *selected, x1, cy, dim, enabled, dt)
             }
             Control::Cycle(text) => self.paint_cycle(p, row.field, text, x1, cy, dim, enabled),
+            Control::Dropdown(text, chosen) => self.paint_dropdown(p, row.field, text, *chosen, x1, cy, dim, enabled),
             Control::Button(label) => {
                 let label = if row.field == Field::Reset && self.confirm_reset { "Confirmar?" } else { label.as_str() };
                 self.paint_button(p, Hit::Button(row.field), label, x1, cy, enabled);
@@ -1560,7 +1617,7 @@ impl Settings {
             Control::Toggle(_) => TOGGLE_W + 12.0 + measure("Desligado"),
             Control::Slider(..) => SLIDER_W + VALUE_W + 16.0,
             Control::Segments(options, _) => options.iter().map(|o| (measure(o) + 28.0).ceil()).sum::<f32>() + 6.0,
-            Control::Cycle(_) => 280.0,
+            Control::Cycle(_) | Control::Dropdown(..) => 280.0,
             Control::Button(label) => button_w(label),
             Control::Buttons(buttons) => buttons.iter().map(|(l, _)| button_w(l) + 8.0).sum(),
             Control::ToggleButtons(_, buttons) => {
@@ -1710,6 +1767,23 @@ impl Settings {
         // O centro também avança (área grande de clique).
         if enabled {
             self.hits.push((rect(r.left + 40.0, r.top, width - 80.0, CONTROL_H), Hit::Cycle(field, 1)));
+        }
+    }
+
+    /// Menu suspenso: valor atual + ▾; o clique abre a lista de opções.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_dropdown(&mut self, p: &Painter, field: Field, text: &str, chosen: bool, x1: f32, cy: f32, dim: f32, enabled: bool) {
+        let width = 280.0;
+        let r = rect(x1 - width, cy - CONTROL_H / 2.0, width, CONTROL_H);
+        let hit = Hit::Dropdown(field);
+        let bg = if enabled && self.hovered(hit) { 0.09 } else { 0.055 };
+        p.fill(r, 7.0, white(bg * dim));
+        p.stroke(r, 7.0, white(0.07 * dim), 1.0);
+        let text_r = rect(r.left + 12.0, r.top, width - 44.0, CONTROL_H);
+        p.text(&self.fonts.field, text, text_r, white(if chosen { 1.0 } else { 0.5 } * dim));
+        p.text(&self.fonts.small_icon, GLYPH_CHEVRON_DOWN, rect(r.right - 36.0, r.top, 32.0, CONTROL_H), white(0.75 * dim));
+        if enabled {
+            self.hits.push((r, hit));
         }
     }
 
@@ -1983,7 +2057,7 @@ impl Settings {
         for (si, def) in info.defs.iter().enumerate() {
             let si = si as u16;
             let value = info.values.get(&def.key).cloned().unwrap_or_else(|| def.default_value());
-            if let SettingKind::List { item_title, item_subtitle, add_label, .. } = &def.kind {
+            if let SettingKind::List { item_title, item_subtitle, add_label, fields, .. } = &def.kind {
                 rows.push(Row {
                     field: Field::ListAdd(si),
                     title: def.title.clone(),
@@ -2012,6 +2086,7 @@ impl Settings {
                     if ii > 0 {
                         buttons.push(("Subir".to_string(), Field::ItemUp(si, ii)));
                     }
+                    let item = &with_labels(item, fields);
                     let title = fill_template(item_title, item);
                     rows.push(Row {
                         field: Field::ItemOpen(si, ii),
@@ -2192,6 +2267,15 @@ impl Settings {
             | Hit::Segment(field @ (Field::Setting(_) | Field::ItemField(_)), _)
             | Hit::Cycle(field @ (Field::Setting(_) | Field::ItemField(_)), _)
             | Hit::Chip(field, _) => self.plugin_control(field, hit),
+            Hit::Dropdown(field) => {
+                if let Some((SettingDef { kind: SettingKind::Select { options, .. }, .. }, value)) = self.field_def(field) {
+                    if !options.is_empty() {
+                        let options = options.into_iter().map(|o| (o.value, o.label)).collect();
+                        let current = value.as_str().unwrap_or("").to_string();
+                        self.request_pick(Pick::Select { field, options, current });
+                    }
+                }
+            }
             Hit::Text(field) => self.start_edit(field),
             Hit::Browse(field) => {
                 if let Some((def, _)) = self.field_def(field) {
@@ -2442,6 +2526,7 @@ impl Settings {
                 window::dispatch_action(&plugin, &key, json!(path));
                 self.notice = Some(("Feito. Veja o resultado na lista.".into(), false));
             }
+            Pick::Select { field, .. } => self.write_field(field, json!(path)),
             Pick::ListAdd { plugin, setting, key, .. } => {
                 let Some(info) = plugin_infos().into_iter().nth(plugin as usize) else { return };
                 let Some(SettingKind::List { fields, .. }) = info.defs.get(setting as usize).map(|d| d.kind.clone()) else {
@@ -2887,12 +2972,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETTINGS_PICK => {
             // O diálogo é modal: roda fora do empréstimo do estado.
             let pick = with_settings(|s| s.pick.take()).flatten();
+            if let Some(Pick::Select { field, options, current }) = pick {
+                if let Some(value) = pick_option(hwnd, &options, &current) {
+                    with_settings(|s| s.write_field(field, json!(value)));
+                }
+                return LRESULT(0);
+            }
             if let Some(pick) = pick {
                 let (folder, filter) = match &pick {
                     Pick::Install => (true, None),
                     Pick::Path { folder, filter, .. } => (*folder, filter.clone()),
                     Pick::Action { folder, .. } => (*folder, None),
                     Pick::ListAdd { folder, filter, .. } => (*folder, filter.clone()),
+                    Pick::Select { .. } => return LRESULT(0),
                 };
                 if let Some(path) = pick_path(hwnd, folder, filter.as_deref()) {
                     with_settings(|s| s.picked(pick, path));
