@@ -66,7 +66,7 @@ Aberta pelo atalho, a ilha pega o teclado (como a paleta) e o devolve para a jan
 Cada plugin é uma pasta com um `plugin.json` (manifesto) e um executável. A ilha inicia o executável e conversa com ele por **JSON, uma mensagem por linha, em stdin/stdout**. Se um plugin fechar sozinho, a ilha continua de pé e o reinicia com espera crescente; depois de várias falhas seguidas, ele fica parado com o motivo na página dele. Os plugins ficam num Job Object: fechando a ilha, eles fecham juntos.
 
 - **Embutidos:** os 6 abaixo, ao lado do `dynamic-island.exe`.
-- **Instalados:** `%APPDATA%\dynamic-island\plugins\<id>\`. Instale em Configurações › Plugins › "Instalar…" (escolha a pasta do plugin; ela é copiada) ou copie a pasta à mão. Um instalado com o mesmo id de um embutido o substitui.
+- **Instalados:** `%APPDATA%\dynamic-island\plugins\<id>\`. Instale em Configurações › Plugins › "Instalar…" (escolha o `.zip` do plugin ou o `plugin.json` dele), com `dynamic-island.exe --install=plugin.zip`, ou copie a pasta à mão. O `.zip` pode ter o `plugin.json` na raiz ou dentro de uma pasta (como sai ao compactar a pasta do plugin); ele é extraído com o `tar.exe` do Windows, e a instalação confere se o executável do `main` está no pacote. Um instalado com o mesmo id de um embutido o substitui.
 - **Configurações de cada plugin:** `%APPDATA%\dynamic-island\plugin-data\<id>.json`. A página de cada plugin nas configurações é gerada a partir do manifesto.
 - **Logs:** `%APPDATA%\dynamic-island\logs\<id>.log` (botão "Ver log" na página do plugin).
 
@@ -146,7 +146,7 @@ fn main() {
 
 **Interface:** o plugin descreve nós (`row`, `column`, `text`, `icon` (glifo Segoe Fluent), `image` / `image_on` (com fundo), `svg`, `ring`, `progress` (com `seekable` + uma ação, vira arrastável e manda a fração 0..1 em `value`), `equalizer`, `button`, `text_button`, `spinner`, `burst` (logo em raios; animado = pontas pulsando em onda), `dot`) e a ilha os desenha, com animações de entrada, saída e mudança. Itens com ação entram na navegação por teclado da expandida.
 
-Para distribuir: uma pasta com `plugin.json` + o executável. Qualquer linguagem que leia e escreva JSON em stdin/stdout serve.
+Para distribuir: um `.zip` com `plugin.json` + o executável (e o `logo.svg`, se houver). Qualquer linguagem que leia e escreva JSON em stdin/stdout serve.
 
 ## Linha de comando (atalhos, scripts e hooks)
 
@@ -157,6 +157,7 @@ Com a ilha rodando, uma segunda chamada do `dynamic-island.exe` manda o pedido p
 | `--settings[=página]` | Abre as configurações (`geral`, `aparecer`, `atalho`, `posicao`, `aparencia`, `plugins`, `plugin:<id>`). |
 | `--palette[=texto]` | Abre a paleta (já com uma busca). |
 | `--expand` | Abre a ilha expandida. |
+| `--install=<arquivo.zip\|pasta>` | Instala um plugin e mostra o resultado na página de plugins (também funciona com a ilha fechada). |
 | `--action=<plugin>:<id> [--value=texto-ou-json]` | Executa uma ação de um plugin (ex.: `--action=scripts:import --value=C:\pasta`). |
 | `--send <plugin>` | Lê um JSON do stdin e entrega ao plugin (usado pelos hooks do Claude). |
 

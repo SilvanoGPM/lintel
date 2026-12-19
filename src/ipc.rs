@@ -116,6 +116,11 @@ pub fn command_from_args() -> String {
         if arg == "--expand" {
             return "expand".into();
         }
+        // `--install=<arquivo.zip|pasta>`: instala um plugin (caminho relativo vira absoluto).
+        if let Some(path) = arg.strip_prefix("--install=") {
+            let path = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
+            return format!("install\n{path}");
+        }
     }
     "show".into()
 }
@@ -143,6 +148,7 @@ pub fn handle(text: &str) {
             crate::window::dispatch_action(plugin, id, value);
         }
         "expand" => crate::window::expand_island(),
+        "install" => crate::settings::install_package_path(body.trim()),
         "send" => {
             let Some(plugin) = words.next() else { return };
             let data = serde_json::from_str(body).unwrap_or(Value::String(body.to_string()));

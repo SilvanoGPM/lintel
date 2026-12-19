@@ -702,6 +702,44 @@ impl Host {
         Ok(manifest.id)
     }
 
+    /// Instala de um pacote: `.zip`, `plugin.json` ou a pasta do plugin.
+    pub fn install_package(&mut self, path: &Path, config: &Config) -> Result<String, String> {
+        let is_zip = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if path.is_dir() {
+            return self.install_checked(path, config);
+        }
+        if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("plugin.json")) {
+            return self.install_checked(path.parent().unwrap_or(path), config);
+        }
+        if !is_zip {
+            return Err("Escolha um .zip, um plugin.json ou a pasta do plugin.".into());
+        }
+        let temp = std::env::temp_dir().join(format!(
+            "dynamic-island-install-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+        ));
+        let result = (|| {
+            extract_zip(path, &temp)?;
+            let dir = find_manifest_dir(&temp).ok_or("O .zip não tem um plugin.json (na raiz ou numa pasta).")?;
+            self.install_checked(&dir, config)
+        })();
+        let _ = std::fs::remove_dir_all(&temp);
+        result
+    }
+
+    /// `install_from`, conferindo antes que o executável está no pacote.
+    fn install_checked(&mut self, dir: &Path, config: &Config) -> Result<String, String> {
+        let text = std::fs::read_to_string(dir.join("plugin.json"))
+            .map_err(|_| "A pasta escolhida não tem um plugin.json.".to_string())?;
+        let manifest: Manifest = serde_json::from_str(&text).map_err(|e| format!("plugin.json inválido: {e}"))?;
+        let main = Path::new(&manifest.main);
+        if manifest.main.trim().is_empty() || (!main.is_absolute() && !dir.join(main).is_file()) {
+            return Err(format!("O pacote não tem o executável \"{}\" que o plugin.json indica.", manifest.main));
+        }
+        self.install_from(dir, config)
+    }
+
     /// Remove um plugin instalado pelo usuário (os que vêm com a ilha só podem ser desligados).
     pub fn uninstall(&mut self, id: &str, config: &Config) -> Result<(), String> {
         let Some(i) = self.index(id) else { return Err("Plugin não encontrado.".into()) };
@@ -720,6 +758,48 @@ impl Host {
             self.stop_index(i);
         }
     }
+}
+
+/// Extrai um .zip com o `tar.exe` do Windows (bsdtar: recusa caminhos com ".." e absolutos).
+fn extract_zip(zip: &Path, to: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    std::fs::create_dir_all(to).map_err(|e| format!("Não foi possível criar a pasta temporária: {e}"))?;
+    let system = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let tar = system.join("System32").join("tar.exe");
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new(&tar)
+        .arg("-xf")
+        .arg(zip)
+        .arg("-C")
+        .arg(to)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Não foi possível abrir o .zip ({}): {e}", tar.display()))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("Não foi possível extrair o .zip: {msg}"));
+    }
+    Ok(())
+}
+
+/// Pasta com o plugin.json: a raiz ou, como nos .zip feitos de uma pasta, a única subpasta
+/// (até dois níveis).
+fn find_manifest_dir(root: &Path) -> Option<PathBuf> {
+    if root.join("plugin.json").is_file() {
+        return Some(root.to_path_buf());
+    }
+    let dirs: Vec<PathBuf> = std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    let mut found: Vec<PathBuf> = Vec::new();
+    for d in &dirs {
+        if d.join("plugin.json").is_file() {
+            found.push(d.clone());
+        } else if dirs.len() == 1 {
+            if let Some(inner) = std::fs::read_dir(d).ok().into_iter().flatten().flatten().map(|e| e.path()).find(|p| p.join("plugin.json").is_file()) {
+                found.push(inner);
+            }
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
 }
 
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -742,4 +822,58 @@ pub fn plugins_folder() -> PathBuf {
 
 pub fn log_file(id: &str) -> PathBuf {
     log_path(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acha_o_manifesto_no_pacote() {
+        let root = std::env::temp_dir().join(format!("island-pkg-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Uma pasta só dentro do .zip (o comum ao compactar a pasta do plugin).
+        std::fs::create_dir_all(root.join("a/meu-plugin")).unwrap();
+        std::fs::write(root.join("a/meu-plugin/plugin.json"), "{}").unwrap();
+        assert_eq!(find_manifest_dir(&root.join("a")), Some(root.join("a/meu-plugin")));
+        // Na raiz.
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::write(root.join("b/plugin.json"), "{}").unwrap();
+        assert_eq!(find_manifest_dir(&root.join("b")), Some(root.join("b")));
+        // Dois níveis (pasta/versão/plugin.json).
+        std::fs::create_dir_all(root.join("c/pacote/v1")).unwrap();
+        std::fs::write(root.join("c/pacote/v1/plugin.json"), "{}").unwrap();
+        assert_eq!(find_manifest_dir(&root.join("c")), Some(root.join("c/pacote/v1")));
+        // Nenhum ou ambíguo.
+        std::fs::create_dir_all(root.join("d/x")).unwrap();
+        assert_eq!(find_manifest_dir(&root.join("d")), None);
+        std::fs::create_dir_all(root.join("e/p1")).unwrap();
+        std::fs::create_dir_all(root.join("e/p2")).unwrap();
+        std::fs::write(root.join("e/p1/plugin.json"), "{}").unwrap();
+        std::fs::write(root.join("e/p2/plugin.json"), "{}").unwrap();
+        assert_eq!(find_manifest_dir(&root.join("e")), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extrai_zip_com_o_tar_do_windows() {
+        let root = std::env::temp_dir().join(format!("island-zip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src/meu-plugin")).unwrap();
+        std::fs::write(root.join("src/meu-plugin/plugin.json"), r#"{"id":"x"}"#).unwrap();
+        let tar = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32/tar.exe");
+        let ok = std::process::Command::new(tar)
+            .args(["-a", "-cf"])
+            .arg(root.join("p.zip"))
+            .arg("-C")
+            .arg(root.join("src"))
+            .arg("meu-plugin")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        extract_zip(&root.join("p.zip"), &root.join("out")).unwrap();
+        assert_eq!(find_manifest_dir(&root.join("out")), Some(root.join("out/meu-plugin")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

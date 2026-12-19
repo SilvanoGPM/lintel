@@ -604,10 +604,16 @@ pub fn search_entries() -> Vec<(String, String, Vec<String>)> {
         .collect()
 }
 
-/// Abre a página de plugins e o seletor de pasta para instalar um.
+/// Abre a página de plugins e o seletor (.zip ou plugin.json) para instalar um.
 pub fn install_plugin_dialog() {
     open_page(Some("plugins"));
     with_settings(|s| s.request_pick(Pick::Install));
+}
+
+/// Instala o pacote (`--install=<.zip|pasta>`) e mostra o resultado na página de plugins.
+pub fn install_package_path(path: &str) {
+    open_page(Some("plugins"));
+    with_settings(|s| s.picked(Pick::Install, path.to_string()));
 }
 
 /// Nome da página para `--settings=` e a paleta (sem acentos).
@@ -2009,7 +2015,7 @@ impl Settings {
         let mut rows = vec![Row {
             field: Field::InstallPlugin,
             title: "Instalar plugin".into(),
-            desc: "Escolha a pasta de um plugin (com plugin.json): ela é copiada para a pasta de plugins.".into(),
+            desc: "Escolha o .zip de um plugin (ou o plugin.json dele): ele é copiado para a pasta de plugins e ligado.".into(),
             warn: false,
             control: Control::Buttons(vec![
                 ("\u{E896} Instalar…".into(), Field::InstallPlugin),
@@ -2510,7 +2516,7 @@ impl Settings {
         match pick {
             Pick::Install => {
                 let config = window::config().unwrap_or_default();
-                let result = window::with_host(|h| h.install_from(std::path::Path::new(&path), &config));
+                let result = window::with_host(|h| h.install_package(std::path::Path::new(&path), &config));
                 match result {
                     Some(Ok(id)) => {
                         window::rescan_plugins();
@@ -2980,7 +2986,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             if let Some(pick) = pick {
                 let (folder, filter) = match &pick {
-                    Pick::Install => (true, None),
+                    Pick::Install => (false, Some("Plugin (.zip ou plugin.json)|*.zip;plugin.json".to_string())),
                     Pick::Path { folder, filter, .. } => (*folder, filter.clone()),
                     Pick::Action { folder, .. } => (*folder, None),
                     Pick::ListAdd { folder, filter, .. } => (*folder, filter.clone()),

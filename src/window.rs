@@ -278,6 +278,11 @@ pub fn run() -> Result<()> {
         if let Some(arg) = std::env::args().find(|a| a == "--palette" || a.starts_with("--palette=")) {
             crate::palette::open_with(arg.split_once('=').map(|(_, q)| q));
         }
+        // `--install=<.zip|pasta>` com a ilha fechada: instala ao iniciar (os plugins já subiram).
+        if let Some(path) = std::env::args().find_map(|a| a.strip_prefix("--install=").map(String::from)) {
+            let path = std::path::absolute(&path).map(|p| p.display().to_string()).unwrap_or(path);
+            crate::settings::install_package_path(&path);
+        }
 
         // Outro app virou o primeiro plano: reafirma o topmost, checa tela cheia e fecha a
         // ilha aberta pelo atalho.
