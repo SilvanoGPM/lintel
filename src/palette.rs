@@ -48,6 +48,7 @@ use windows_numerics::{Vector2, Vector3};
 use crate::compositor::{animation_factor, create_window_target, spring_to, stop, tween_to, Spring, Value};
 use crate::render::{rect, rgba, Graphics};
 use crate::textedit::{self, Key, TextEdit};
+use crate::theme::{self, Gradient, Rgba};
 use crate::window;
 
 // --- Medidas (DIPs) -------------------------------------------------------------------------
@@ -854,6 +855,11 @@ struct Palette {
     fonts: Fonts,
     root: ContainerVisual,
     body_geo: CompositionRoundedRectangleGeometry,
+    /// Contorno (o corpo inflado pela espessura, atrás dele) e a espessura em px.
+    border_geo: CompositionRoundedRectangleGeometry,
+    border_px: f32,
+    /// Gradiente vertical do fundo: a ponta de baixo acompanha a altura.
+    gradient: Option<windows::UI::Composition::CompositionLinearGradientBrush>,
     /// Mantém as orelhas vivas junto com a paleta.
     _ears: [SpriteVisual; 2],
     content: SpriteVisual,
@@ -1181,21 +1187,64 @@ fn create() -> Result<()> {
         body_geo.SetCornerRadius(Vector2 { X: RADIUS * s, Y: RADIUS * s })?;
         body_geo.SetOffset(Vector2 { X: body_x, Y: 0.0 })?;
         body_geo.SetSize(Vector2 { X: W * s, Y: (INPUT_H + FOOTER_H + RADIUS) * s })?;
-        let shape = c.CreateSpriteShapeWithGeometry(&body_geo)?;
         let alpha = window::config().map(|cfg| cfg.opacity.max(0.9)).unwrap_or(0.96);
-        shape.SetFillBrush(&c.CreateColorBrushWithColor(Color { A: (alpha * 255.0) as u8, R: 0, G: 0, B: 0 })?)?;
+        let t = theme::current();
+        let (bg, bg_end) = (t.colors.background.times(alpha), t.colors.background_end.times(alpha));
+        // Contorno: o corpo inflado pela espessura, por baixo dele (as orelhas desenham o arco).
+        let border_px = (t.border_width * s).max(0.0);
+        let border_geo = c.CreateRoundedRectangleGeometry()?;
+        border_geo.SetCornerRadius(Vector2 { X: RADIUS * s + border_px, Y: RADIUS * s + border_px })?;
+        border_geo.SetOffset(Vector2 { X: body_x - border_px, Y: 0.0 })?;
+        border_geo.SetSize(Vector2 { X: W * s + 2.0 * border_px, Y: (INPUT_H + FOOTER_H + RADIUS) * s + border_px })?;
+        if border_px > 0.0 {
+            let border = c.CreateSpriteShapeWithGeometry(&border_geo)?;
+            border.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(t.colors.border))?)?;
+            body.Shapes()?.Append(&border)?;
+        }
+        let shape = c.CreateSpriteShapeWithGeometry(&body_geo)?;
+        let mut gradient = None;
+        match t.gradient {
+            Gradient::Solid => shape.SetFillBrush(&c.CreateColorBrushWithColor(ui_color(bg))?)?,
+            kind => {
+                // Pontas em px do corpo (que começa RADIUS acima da tela).
+                let brush = c.CreateLinearGradientBrush()?;
+                brush.SetMappingMode(windows::UI::Composition::CompositionMappingMode::Absolute)?;
+                let stops = brush.ColorStops()?;
+                stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(bg))?)?;
+                stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(bg_end))?)?;
+                if kind == Gradient::Horizontal {
+                    brush.SetStartPoint(Vector2 { X: body_x, Y: 0.0 })?;
+                    brush.SetEndPoint(Vector2 { X: body_x + W * s, Y: 0.0 })?;
+                } else {
+                    let top = if t.ears { EAR * s } else { 0.0 } + RADIUS * s;
+                    brush.SetStartPoint(Vector2 { X: 0.0, Y: top })?;
+                    brush.SetEndPoint(Vector2 { X: 0.0, Y: (INPUT_H + FOOTER_H + RADIUS) * s })?;
+                    gradient = Some(brush.clone());
+                }
+                shape.SetFillBrush(&brush)?;
+            }
+        }
         body.Shapes()?.Append(&shape)?;
         root.Children()?.InsertAtTop(&body)?;
 
-        // Orelhas.
+        // Orelhas (cada uma da cor do fundo onde encosta; a direita é a esquerda espelhada).
         let ear_px = (EAR * s).round();
-        let ear_surface = g.surface(ear_px, ear_px)?;
-        let color = rgba(0, 0, 0, alpha);
-        g.draw(&ear_surface, s, |dc, _, _| Graphics::fill_ear(dc, 0.0, 0.0, EAR, color))?;
-        let ear_brush = c.CreateSurfaceBrushWithSurface(&ear_surface)?;
-        ear_brush.SetStretch(CompositionStretch::Fill)?;
+        let ear_colors = if t.gradient == Gradient::Horizontal { [bg, bg_end] } else { [bg, bg] };
         let ears = [c.CreateSpriteVisual()?, c.CreateSpriteVisual()?];
         for (i, ear) in ears.iter().enumerate() {
+            let ear_surface = g.surface(ear_px, ear_px)?;
+            let color = d2d_of(ear_colors[i]);
+            let stroke = (t.border_width > 0.0).then(|| (d2d_of(t.colors.border), t.border_width));
+            g.draw(&ear_surface, s, |dc, _, _| {
+                Graphics::fill_ear(dc, 0.0, 0.0, EAR, color)?;
+                if let Some((color, width)) = stroke {
+                    Graphics::stroke_ear(dc, 0.0, 0.0, EAR, width, color)?;
+                }
+                Ok(())
+            })?;
+            let ear_brush = c.CreateSurfaceBrushWithSurface(&ear_surface)?;
+            ear_brush.SetStretch(CompositionStretch::Fill)?;
+            ear.SetIsVisible(t.ears)?;
             ear.SetBrush(&ear_brush)?;
             ear.SetSize(Vector2 { X: ear_px, Y: ear_px })?;
             let x = if i == 0 { body_x - ear_px + 0.5 } else { body_x + W * s - 0.5 };
@@ -1210,7 +1259,7 @@ fn create() -> Result<()> {
 
         // Destaque do item selecionado (desliza com mola).
         let highlight = c.CreateSpriteVisual()?;
-        highlight.SetBrush(&c.CreateColorBrushWithColor(Color { A: 0x1C, R: 255, G: 255, B: 255 })?)?;
+        highlight.SetBrush(&c.CreateColorBrushWithColor(ui_color(t.neutral(Rgba::new(255, 255, 255, 0x1C))))?)?;
         let hl_geo = c.CreateRoundedRectangleGeometry()?;
         hl_geo.SetCornerRadius(Vector2 { X: 12.0 * s, Y: 12.0 * s })?;
         hl_geo.SetSize(Vector2 { X: (W - 2.0 * ROW_X) * s, Y: ROW_H * s })?;
@@ -1231,7 +1280,7 @@ fn create() -> Result<()> {
         root.Children()?.InsertAtTop(&content)?;
 
         let caret = c.CreateSpriteVisual()?;
-        caret.SetBrush(&c.CreateColorBrushWithColor(Color { A: 0xF0, R: 255, G: 255, B: 255 })?)?;
+        caret.SetBrush(&c.CreateColorBrushWithColor(ui_color(t.neutral(Rgba::new(255, 255, 255, 0xF0))))?)?;
         caret.SetSize(Vector2 { X: (1.5 * s).max(1.0), Y: 22.0 * s })?;
         root.Children()?.InsertAtTop(&caret)?;
 
@@ -1247,6 +1296,9 @@ fn create() -> Result<()> {
             fonts,
             root,
             body_geo,
+            border_geo,
+            border_px,
+            gradient,
             _ears: ears,
             content,
             surface,
@@ -1297,9 +1349,23 @@ fn create() -> Result<()> {
     Ok(())
 }
 
+fn ui_color(c: Rgba) -> Color {
+    Color { A: c.a, R: c.r, G: c.g, B: c.b }
+}
+
+fn d2d_of(c: Rgba) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+    rgba(c.r, c.g, c.b, c.alpha())
+}
+
+/// O tema mudou: a paleta aberta fecha (na próxima vez ela já nasce com o tema novo).
+pub fn refresh_theme() {
+    close();
+}
+
 fn make_fonts(g: &Graphics) -> Result<Fonts> {
-    let text = if g.has_font("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" };
-    let display = if g.has_font("Segoe UI Variable Display") { "Segoe UI Variable Display" } else { "Segoe UI" };
+    let (display, text) = crate::scene::theme_fonts(g);
+    let text = if g.has_font(&text) { text.as_str() } else { "Segoe UI" };
+    let display = if g.has_font(&display) { display.as_str() } else { "Segoe UI" };
     let icons = if g.has_font("Segoe Fluent Icons") { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" };
     let (n, sb) = (DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD);
     let (lead, center, trail) = (DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_TRAILING);
@@ -1567,11 +1633,27 @@ impl Palette {
         self.height = target;
         let s = self.scale;
         let size = Vector2 { X: W * s, Y: (target + RADIUS) * s };
-        let _ = if self.closing || animation_factor().is_none() {
+        let b = self.border_px;
+        let border = Vector2 { X: size.X + 2.0 * b, Y: size.Y + b };
+        let end = Vector2 { X: 0.0, Y: size.Y };
+        let instant = self.closing || animation_factor().is_none();
+        let _ = if instant {
             stop(&self.body_geo, "Size").and_then(|_| self.body_geo.SetSize(size))
         } else {
             spring_to(&self.c, &self.body_geo, "Size", Value::Vec2(size), SPRING_SIZE)
         };
+        let _ = if instant {
+            stop(&self.border_geo, "Size").and_then(|_| self.border_geo.SetSize(border))
+        } else {
+            spring_to(&self.c, &self.border_geo, "Size", Value::Vec2(border), SPRING_SIZE)
+        };
+        if let Some(brush) = &self.gradient {
+            let _ = if instant {
+                stop(brush, "EndPoint").and_then(|_| brush.SetEndPoint(end))
+            } else {
+                spring_to(&self.c, brush, "EndPoint", Value::Vec2(end), SPRING_SIZE)
+            };
+        }
     }
 
     // --- Desenho ----------------------------------------------------------------------------
@@ -1629,6 +1711,10 @@ impl Palette {
         caret_x: &Cell<f32>,
     ) -> Result<()> {
         let brush = unsafe { dc.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)? };
+        let t = theme::current();
+        // Branco com alfa (o desenho foi pensado em branco sobre preto) nas cores do tema.
+        let n = |a: f32| d2d_of(t.neutral(Rgba::rgb(255, 255, 255)).times(a));
+        let accent = |a: f32| d2d_of(t.accent_or(Rgba::rgb(0x4C, 0x8D, 0xFF)).times(a));
         let text = |format: &IDWriteTextFormat, s: &str, r: windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F, color| {
             let wide: Vec<u16> = s.encode_utf16().collect();
             unsafe {
@@ -1646,20 +1732,20 @@ impl Palette {
         };
 
         // Campo de busca (no modo argumento: chip do comando + o texto dele).
-        text(&self.fonts.search_icon, "\u{E721}", rect(16.0, 0.0, 28.0, INPUT_H), rgba(255, 255, 255, 0.6));
+        text(&self.fonts.search_icon, "\u{E721}", rect(16.0, 0.0, 28.0, INPUT_H), n(0.6));
         let input_x = self.input_x();
         if let Some(arg) = &self.arg {
             let chip_w = input_x - INPUT_X - CHIP_GAP;
             let chip = rect(INPUT_X - 6.0, (INPUT_H - 30.0) / 2.0, chip_w, 30.0);
             unsafe {
-                brush.SetColor(&rgba(0x4C, 0x8D, 0xFF, 0.22));
+                brush.SetColor(&accent(0.22));
                 dc.FillRoundedRectangle(
                     &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: chip, radiusX: 8.0, radiusY: 8.0 },
                     &brush,
                 );
             }
-            text(&self.fonts.chip_icon, &glyph_text(&arg.glyph), rect(chip.left + 6.0, chip.top, 22.0, 30.0), rgba(0xB8, 0xD0, 0xFF, 1.0));
-            text(&self.fonts.title, &arg.title, rect(chip.left + 32.0, chip.top, chip_w - 40.0, 30.0), rgba(0xDD, 0xE8, 0xFF, 1.0));
+            text(&self.fonts.chip_icon, &glyph_text(&arg.glyph), rect(chip.left + 6.0, chip.top, 22.0, 30.0), d2d_of(t.accent_or(Rgba::rgb(0xB8, 0xD0, 0xFF))));
+            text(&self.fonts.title, &arg.title, rect(chip.left + 32.0, chip.top, chip_w - 40.0, 30.0), d2d_of(t.accent_or(Rgba::rgb(0xDD, 0xE8, 0xFF))));
         }
         let input_w = W - input_x - 20.0;
         if self.edit.text.is_empty() {
@@ -1667,7 +1753,7 @@ impl Palette {
                 Some(arg) => arg.placeholder.as_str(),
                 None => "Pesquisar apps, comandos, configurações…",
             };
-            text(&self.fonts.input, placeholder, rect(input_x, 0.0, input_w, INPUT_H), rgba(255, 255, 255, 0.38));
+            text(&self.fonts.input, placeholder, rect(input_x, 0.0, input_w, INPUT_H), n(0.38));
             caret_x.set(input_x);
         } else {
             let layout = self.g.text_layout(&self.fonts.input, &self.edit.text, 10_000.0, INPUT_H, false)?;
@@ -1693,11 +1779,11 @@ impl Palette {
             if let Some((a, b)) = self.edit.selection_utf16() {
                 let (xa, xb) = (pos(a), pos(b));
                 unsafe {
-                    brush.SetColor(&rgba(0x4C, 0x8D, 0xFF, 0.45));
+                    brush.SetColor(&accent(0.45));
                     dc.FillRectangle(&rect(x0 + xa, INPUT_H / 2.0 - 13.0, xb - xa, 26.0), &brush);
                 }
             }
-            Graphics::draw_layout(dc, &layout, x0, 0.0, rgba(255, 255, 255, 0.96))?;
+            Graphics::draw_layout(dc, &layout, x0, 0.0, n(0.96))?;
             unsafe { dc.PopAxisAlignedClip() };
             caret_x.set(x0 + cx);
         }
@@ -1705,7 +1791,7 @@ impl Palette {
         // Linha separadora.
         if !visible.is_empty() {
             unsafe {
-                brush.SetColor(&rgba(255, 255, 255, 0.08));
+                brush.SetColor(&n(0.08));
                 dc.FillRectangle(&rect(16.0, INPUT_H - 0.5, W - 32.0, 1.0), &brush);
             }
         }
@@ -1723,7 +1809,7 @@ impl Palette {
                         dc.DrawBitmap(&b, Some(&icon_r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
                     },
                     None => unsafe {
-                        brush.SetColor(&rgba(255, 255, 255, 0.08));
+                        brush.SetColor(&n(0.08));
                         dc.FillRoundedRectangle(
                             &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 7.0, radiusY: 7.0 },
                             &brush,
@@ -1733,7 +1819,7 @@ impl Palette {
                 Icon::Image(path) => {
                     let area = rect(ROW_X + 8.0, y + (ROW_H - 36.0) / 2.0, 36.0, 36.0);
                     unsafe {
-                        brush.SetColor(&rgba(255, 255, 255, 0.06));
+                        brush.SetColor(&n(0.06));
                         dc.FillRoundedRectangle(
                             &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: area, radiusX: 6.0, radiusY: 6.0 },
                             &brush,
@@ -1754,13 +1840,13 @@ impl Palette {
                         }
                         brush.SetColor(&rgba(*r, *g, *b, *a as f32 / 255.0));
                         dc.FillRoundedRectangle(&rr, &brush);
-                        brush.SetColor(&rgba(255, 255, 255, 0.25));
+                        brush.SetColor(&n(0.25));
                         dc.DrawRoundedRectangle(&rr, &brush, 1.0, None);
                     }
                 }
                 Icon::Glyph(glyph) => {
                     unsafe {
-                        brush.SetColor(&rgba(255, 255, 255, if selected { 0.12 } else { 0.07 }));
+                        brush.SetColor(&n(if selected { 0.12 } else { 0.07 }));
                         dc.FillRoundedRectangle(
                             &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 8.0, radiusY: 8.0 },
                             &brush,
@@ -1769,9 +1855,9 @@ impl Palette {
                     let g = glyph_text(glyph);
                     let private = g.chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
                     if private {
-                        text(&self.fonts.icon, &g, icon_r, rgba(255, 255, 255, 0.9));
+                        text(&self.fonts.icon, &g, icon_r, n(0.9));
                     } else {
-                        text(&self.fonts.title, &g, rect(icon_r.left + 6.0, icon_r.top, 22.0, 28.0), rgba(255, 255, 255, 0.95));
+                        text(&self.fonts.title, &g, rect(icon_r.left + 6.0, icon_r.top, 22.0, 28.0), n(0.95));
                     }
                 }
             }
@@ -1782,20 +1868,20 @@ impl Palette {
             let tw = W - tx - kind_w - 34.0 - chevron;
             let confirming = self.confirm.as_deref() == Some(item.id.as_str()) && selected;
             if item.subtitle.is_empty() && !confirming {
-                text(&self.fonts.title, &item.title, rect(tx, y, tw, ROW_H), rgba(255, 255, 255, 0.95));
+                text(&self.fonts.title, &item.title, rect(tx, y, tw, ROW_H), n(0.95));
             } else {
-                text(&self.fonts.title, &item.title, rect(tx, y + 6.0, tw, 20.0), rgba(255, 255, 255, 0.95));
+                text(&self.fonts.title, &item.title, rect(tx, y + 6.0, tw, 20.0), n(0.95));
                 let (sub, color) = if confirming {
-                    ("Pressione Enter de novo para confirmar".to_string(), rgba(0xFF, 0xB4, 0x6B, 1.0))
+                    ("Pressione Enter de novo para confirmar".to_string(), d2d_of(t.semantic(Rgba::rgb(0xFF, 0xB4, 0x6B))))
                 } else {
-                    (item.subtitle.clone(), rgba(255, 255, 255, 0.55))
+                    (item.subtitle.clone(), n(0.55))
                 };
                 text(&self.fonts.subtitle, &sub, rect(tx, y + 25.0, tw, 18.0), color);
             }
             if chevron > 0.0 {
-                text(&self.fonts.title, "›", rect(W - ROW_X - 22.0, y - 1.0, 14.0, ROW_H), rgba(255, 255, 255, if selected { 0.75 } else { 0.4 }));
+                text(&self.fonts.title, "›", rect(W - ROW_X - 22.0, y - 1.0, 14.0, ROW_H), n(if selected { 0.75 } else { 0.4 }));
             }
-            text(&self.fonts.kind, &item.kind, rect(W - ROW_X - 16.0 - chevron - kind_w, y, kind_w, ROW_H), rgba(255, 255, 255, 0.42));
+            text(&self.fonts.kind, &item.kind, rect(W - ROW_X - 16.0 - chevron - kind_w, y, kind_w, ROW_H), n(0.42));
         }
 
         // Painel de prévia do item selecionado, entre a lista e o rodapé.
@@ -1805,7 +1891,7 @@ impl Palette {
             let area = rect(16.0, top + 4.0, W - 32.0, PREVIEW_H - 12.0);
             let inner = rect(area.left + 12.0, area.top + 10.0, area.right - area.left - 24.0, area.bottom - area.top - 20.0);
             unsafe {
-                brush.SetColor(&rgba(255, 255, 255, 0.05));
+                brush.SetColor(&n(0.05));
                 dc.FillRoundedRectangle(
                     &windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT { rect: area, radiusX: 10.0, radiusY: 10.0 },
                     &brush,
@@ -1827,20 +1913,20 @@ impl Palette {
                         }
                         brush.SetColor(&rgba(r, g, b, a as f32 / 255.0));
                         dc.FillRoundedRectangle(&rr, &brush);
-                        brush.SetColor(&rgba(255, 255, 255, 0.25));
+                        brush.SetColor(&n(0.25));
                         dc.DrawRoundedRectangle(&rr, &brush, 1.0, None);
                     }
                     tx = sw.right + 16.0;
                 }
                 let body = item.preview_text.as_deref().unwrap_or("");
-                text(&self.fonts.body, body, rect(tx, inner.top, inner.right - tx, inner.bottom - inner.top), rgba(255, 255, 255, 0.75));
+                text(&self.fonts.body, body, rect(tx, inner.top, inner.right - tx, inner.bottom - inner.top), n(0.75));
             }
         }
 
         // Rodapé.
         let fy = self.target_height() - FOOTER_H;
         unsafe {
-            brush.SetColor(&rgba(255, 255, 255, 0.06));
+            brush.SetColor(&n(0.06));
             dc.FillRectangle(&rect(16.0, fy, W - 32.0, 1.0), &brush);
         }
         let draggable = self.results.get(self.selected).is_some_and(|i| i.file.is_some());
@@ -1870,11 +1956,11 @@ impl Palette {
             };
             format!("↑↓ navegar   ↵ {action}   Esc fechar")
         };
-        text(&self.fonts.footer, &hint, rect(20.0, fy, W - 160.0, FOOTER_H), rgba(255, 255, 255, 0.45));
+        text(&self.fonts.footer, &hint, rect(20.0, fy, W - 160.0, FOOTER_H), n(0.45));
         if self.results.len() > 1 {
             let count = format!("{} de {}", self.selected + 1, self.results.len());
             let cw = self.g.measure(&self.fonts.footer, &count) + 4.0;
-            text(&self.fonts.footer, &count, rect(W - 20.0 - cw, fy, cw, FOOTER_H), rgba(255, 255, 255, 0.35));
+            text(&self.fonts.footer, &count, rect(W - 20.0 - cw, fy, cw, FOOTER_H), n(0.35));
         }
         Ok(())
     }

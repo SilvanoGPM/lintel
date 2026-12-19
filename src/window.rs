@@ -186,14 +186,52 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 fn material_for(config: &Config) -> Material {
+    let t = crate::theme::current();
     Material {
         blur: config.blur,
         alpha: (config.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+        background: t.colors.background,
+        background_end: t.colors.background_end,
+        gradient: t.gradient,
+        border: t.colors.border,
+        border_width: t.border_width,
+        expanded_radius: t.expanded_radius,
+        ears: t.ears,
     }
+}
+
+/// Torna ativo o tema da configuração (se ele sumiu, o padrão). `true` = mudou.
+fn load_theme(config: &Config) -> bool {
+    crate::theme::set(crate::theme::load(&config.theme).unwrap_or_default())
+}
+
+/// Reaplica o tema ativo na ilha, na paleta e nas dicas.
+fn apply_theme(hwnd: HWND) {
+    with_state(|s| {
+        let material = material_for(&s.config);
+        let _ = s.island.set_theme(material);
+    });
+    crate::palette::refresh_theme();
+    crate::tooltip::hide(hwnd);
+    relayout(hwnd);
+    settle_rest(hwnd);
+}
+
+/// O tema ativo foi editado (tela de configurações): relê, aplica e grava logo depois.
+pub fn theme_edited() {
+    let Some((hwnd, config)) = with_state(|s| (s.hwnd, s.config.clone())) else { return };
+    if load_theme(&config) {
+        apply_theme(hwnd);
+    }
+    unsafe {
+        SetTimer(Some(hwnd), TIMER_SAVE, SAVE_DELAY_MS, None);
+    }
+    crate::settings::refresh();
 }
 
 pub fn run() -> Result<()> {
     let config = Config::load();
+    load_theme(&config);
     set_animation_speed(config.animation.factor());
     unsafe {
         let instance = GetModuleHandleW(None)?;
@@ -1723,6 +1761,9 @@ fn apply_config(hwnd: HWND) {
     if old.blur != new.blur || old.opacity != new.opacity {
         with_state(|s| s.island.set_material(material_for(&new)));
     }
+    if old.theme != new.theme && load_theme(&new) {
+        apply_theme(hwnd);
+    }
     if old.toggle_hotkey != new.toggle_hotkey {
         with_state(register_hotkey);
     }
@@ -1767,6 +1808,7 @@ fn apply_config(hwnd: HWND) {
 }
 
 fn save_now() {
+    crate::theme::flush();
     with_state(|s| {
         if std::mem::take(&mut s.dirty) {
             if let Err(e) = s.config.save() {

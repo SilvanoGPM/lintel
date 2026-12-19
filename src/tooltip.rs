@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use windows::core::w;
+use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL};
 use windows::Win32::Graphics::Gdi::{
@@ -30,6 +30,7 @@ struct Tip {
     pending: Option<(String, RECT)>,
     font: Option<HFONT>,
     font_dpi: u32,
+    font_family: String,
 }
 
 thread_local! {
@@ -126,9 +127,6 @@ fn window(owner: HWND) -> Option<HWND> {
             &corner as *const _ as *const _,
             std::mem::size_of_val(&corner) as u32,
         );
-        // Borda fina do DWM (a dos cantos arredondados), um pouco mais clara que o fundo.
-        let border = COLORREF(0x00484848);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, 4);
         TIP.with(|t| t.borrow_mut().hwnd = Some(hwnd));
         Some(hwnd)
     }
@@ -137,9 +135,11 @@ fn window(owner: HWND) -> Option<HWND> {
 /// Fonte da dica (Segoe UI 9 pt) no DPI da janela.
 fn font(hwnd: HWND) -> HFONT {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let family = theme::with(|t| t.font.clone());
+    let family = if family.is_empty() { "Segoe UI".to_string() } else { family };
     TIP.with(|t| {
         let mut t = t.borrow_mut();
-        if let (Some(f), true) = (t.font, t.font_dpi == dpi) {
+        if let (Some(f), true) = (t.font, t.font_dpi == dpi && t.font_family == family) {
             return f;
         }
         if let Some(old) = t.font.take() {
@@ -163,11 +163,12 @@ fn font(hwnd: HWND) -> HFONT {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                w!("Segoe UI"),
+                &HSTRING::from(family.as_str()),
             )
         };
         t.font = Some(f);
         t.font_dpi = dpi;
+        t.font_family = family;
         f
     })
 }
@@ -202,13 +203,28 @@ fn show(owner: HWND, text: String, anchor: RECT) {
     }
     x = x.clamp(work.left + 4, (work.right - w - 4).max(work.left + 4));
     TIP.with(|t| t.borrow_mut().shown = Some(text));
+    // Borda fina do DWM (a dos cantos arredondados): a do tema, ou um pouco mais clara que o fundo.
+    let border = colorref(theme::with(|t| {
+        if t.border_width > 0.0 { t.colors.border } else { t.neutral(Rgba::rgb(0x48, 0x48, 0x48)) }
+    }));
     unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const _ as *const _, 4);
         let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         let _ = InvalidateRect(Some(hwnd), None, true);
     }
 }
 
 use windows::Win32::Graphics::Gdi::InvalidateRect;
+
+/// Cor opaca do tema para o GDI (a transparência é composta sobre o fundo do tema).
+fn colorref(c: Rgba) -> COLORREF {
+    let bg = theme::with(|t| t.colors.background);
+    let a = c.alpha();
+    let ch = |v: u8, b: u8| (b as f32 + (v as f32 - b as f32) * a).round() as u32;
+    COLORREF(ch(c.r, bg.r) | ch(c.g, bg.g) << 8 | ch(c.b, bg.b) << 16)
+}
+
+use crate::theme::{self, Rgba};
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
@@ -219,7 +235,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let dc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let bg = CreateSolidBrush(COLORREF(0x002B2B2B));
+            let bg = CreateSolidBrush(colorref(theme::with(|t| t.neutral(Rgba::rgb(0x2B, 0x2B, 0x2B)))));
             FillRect(dc, &rc, bg);
             let _ = DeleteObject(HGDIOBJ(bg.0));
             let text = TIP.with(|t| t.borrow().shown.clone()).unwrap_or_default();
@@ -228,7 +244,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let mut inner = RECT { left: rc.left + pad_x, top: rc.top + pad_y, right: rc.right - pad_x, bottom: rc.bottom - pad_y };
             let old = SelectObject(dc, HGDIOBJ(font(hwnd).0));
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00EBEBEB));
+            SetTextColor(dc, colorref(theme::with(|t| t.neutral(Rgba::rgb(0xEB, 0xEB, 0xEB)))));
             let mut wide: Vec<u16> = text.encode_utf16().collect();
             DrawTextW(dc, &mut wide, &mut inner, DT_WORDBREAK | DT_NOPREFIX);
             SelectObject(dc, old);

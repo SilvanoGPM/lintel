@@ -9,8 +9,9 @@ use windows::core::Result;
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    CompositionRoundedRectangleGeometry, CompositionStretch, Compositor,
-    ContainerVisual, LayerVisual, ShapeVisual, SpriteVisual,
+    CompositionLinearGradientBrush, CompositionMappingMode, CompositionRoundedRectangleGeometry,
+    CompositionSpriteShape, CompositionStretch, Compositor, ContainerVisual, LayerVisual,
+    ShapeVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::HWND;
 use windows_numerics::{Vector2, Vector3};
@@ -20,10 +21,12 @@ use island_sdk::Alert;
 use crate::compositor::{create_window_target, spring_to, stop, tween_to, Spring, Value};
 use crate::plugins::Content;
 use crate::render::{rect, rgba, Graphics};
-use crate::scene::{Layout, Scene, COMPACT_H, COMPACT_RADIUS, IDLE_W, MAX_EXPANDED_H};
 
-/// Raio dos cantos de baixo da ilha expandida (os de cima ficam retos, colados no topo).
-const EXPANDED_RADIUS: f32 = 28.0;
+fn rgba_of(c: Rgba) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+    rgba(c.r, c.g, c.b, c.alpha())
+}
+use crate::scene::{Layout, Scene, COMPACT_H, IDLE_W, MAX_EXPANDED_H};
+use crate::theme::{self, Gradient, Rgba};
 /// Lado das "orelhas" côncavas nos cantos de cima.
 const EAR: f32 = 12.0;
 /// Quanto (px) cada orelha avança por baixo do corpo, para nunca haver fresta na junção.
@@ -138,12 +141,12 @@ impl Metrics {
 
     /// Forma compacta para uma largura em DIPs (usada para a zona de gatilho).
     pub fn compact_shape(&self, w: f32) -> Shape {
-        self.shape(w, COMPACT_H, COMPACT_RADIUS)
+        self.shape(w, COMPACT_H, theme::with(|t| t.compact_radius))
     }
 
     /// Retângulo (px) que cobre a ilha expandida, as orelhas e o overshoot da mola.
     pub fn expanded_bounds(&self, expanded_h: f32) -> (i32, i32, i32, i32) {
-        let s = self.shape(self.expanded_w, expanded_h, EXPANDED_RADIUS);
+        let s = self.shape(self.expanded_w, expanded_h, theme::with(|t| t.expanded_radius));
         let extra = (EAR + PAD) * self.scale;
         (
             (s.x - extra).floor() as i32,
@@ -154,11 +157,34 @@ impl Metrics {
     }
 }
 
-/// Material da ilha: preto com opacidade `alpha`, com ou sem o blur do que está atrás.
+/// Material da ilha: fundo (cor ou gradiente do tema) com opacidade `alpha`, com ou sem o
+/// blur do que está atrás, contorno, cantos e orelhas.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Material {
     pub blur: bool,
     pub alpha: u8,
+    pub background: Rgba,
+    pub background_end: Rgba,
+    pub gradient: Gradient,
+    pub border: Rgba,
+    /// DIPs; 0 = sem contorno.
+    pub border_width: f32,
+    pub expanded_radius: f32,
+    pub ears: bool,
+}
+
+impl Material {
+    /// Cor das orelhas (esquerda, direita): a do fundo onde cada uma encosta no corpo.
+    fn ear_colors(&self) -> (Rgba, Rgba) {
+        match self.gradient {
+            Gradient::Horizontal => (self.background, self.background_end),
+            _ => (self.background, self.background),
+        }
+    }
+}
+
+fn ui(c: Rgba) -> Color {
+    Color { A: c.a, R: c.r, G: c.g, B: c.b }
 }
 
 pub struct Island {
@@ -181,6 +207,14 @@ pub struct Island {
     /// O preenchimento preto. É uma forma (com antialiasing), não um recorte: é ela que
     /// define o contorno visível da ilha.
     fill: ShapeVisual,
+    /// A forma do preenchimento (o pincel troca com o tema: cor ou gradiente).
+    fill_shape: CompositionSpriteShape,
+    /// Gradiente do fundo, quando há (as pontas acompanham a forma).
+    gradient: Option<CompositionLinearGradientBrush>,
+    /// Contorno: o corpo inflado pela espessura, atrás do preenchimento. As orelhas cobrem a
+    /// parte dele na altura delas e desenham o arco do contorno, então a linha é contínua.
+    border_shape: CompositionSpriteShape,
+    border_geometry: CompositionRoundedRectangleGeometry,
     /// Blur do que está atrás (HostBackdropBrush), quando ligado.
     blur: Option<SpriteVisual>,
     fill_geometry: CompositionRoundedRectangleGeometry,
@@ -217,6 +251,7 @@ impl Island {
 
         let fill_geometry = compositor.CreateRoundedRectangleGeometry()?;
         let clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
+        let border_geometry = compositor.CreateRoundedRectangleGeometry()?;
 
         // 1) Blur do que está atrás (por baixo do preto), se ligado (ver `set_material`).
         let backdrop_box = compositor.CreateContainerVisual()?;
@@ -229,13 +264,13 @@ impl Island {
         shell.SetOpacity(material.alpha as f32 / 255.0)?;
         scaler.Children()?.InsertAtTop(&shell)?;
         let fill = compositor.CreateShapeVisual()?;
-        let shape = compositor.CreateSpriteShapeWithGeometry(&fill_geometry)?;
-        let fill_brush = compositor.CreateColorBrushWithColor(Color { A: 255, R: 0, G: 0, B: 0 })?;
-        shape.SetFillBrush(&fill_brush)?;
-        fill.Shapes()?.Append(&shape)?;
+        let border_shape = compositor.CreateSpriteShapeWithGeometry(&border_geometry)?;
+        fill.Shapes()?.Append(&border_shape)?;
+        let fill_shape = compositor.CreateSpriteShapeWithGeometry(&fill_geometry)?;
+        fill.Shapes()?.Append(&fill_shape)?;
         shell.Children()?.InsertAtTop(&fill)?;
 
-        // Orelhas: desenhadas com D2D (antialiasing próprio), pretas como o preenchimento.
+        // Orelhas: desenhadas com D2D (antialiasing próprio), da cor do preenchimento.
         let ears = [compositor.CreateSpriteVisual()?, compositor.CreateSpriteVisual()?];
         for ear in &ears {
             shell.Children()?.InsertAtTop(ear)?;
@@ -264,6 +299,10 @@ impl Island {
             content,
             shell,
             fill,
+            fill_shape,
+            gradient: None,
+            border_shape,
+            border_geometry,
             blur: None,
             fill_geometry,
             clip_geometry,
@@ -273,11 +312,12 @@ impl Island {
             expanded: false,
             // Começa escondida; a janela decide quando mostrar.
             visible: false,
-            compact: (IDLE_W, COMPACT_H, COMPACT_RADIUS),
+            compact: (IDLE_W, COMPACT_H, theme::with(|t| t.compact_radius)),
             expanded_h: crate::scene::MIN_EXPANDED_H,
             scene,
         };
         island.set_blur(material.blur)?;
+        island.apply_brushes()?;
         island.build_ears()?;
         island.sync_sizes();
         island.apply_layout()?;
@@ -291,22 +331,31 @@ impl Island {
         // encontram e o fundo vaza entre elas (uma linha clara de 1 px que pisca).
         let side = self.ear_size();
         let (width, height) = (side + EAR_OVERLAP + EAR_PAD * 2.0, side + EAR_PAD * 2.0);
-        let surface = self.graphics.surface(width, height)?;
-        let color = rgba(0, 0, 0, 1.0);
         let k = self.metrics.scale;
-        self.graphics.draw(&surface, k, |dc, _, _| {
-            // Coordenadas em DIPs: converte as medidas em px.
-            let (pad, r, overlap) = (EAR_PAD / k, side / k, EAR_OVERLAP / k);
-            Graphics::fill_ear(dc, pad, pad, r, color)?;
-            let brush = unsafe { dc.CreateSolidColorBrush(&color, None)? };
-            unsafe { dc.FillRectangle(&rect(pad + r, pad, overlap, r), &brush) };
-            Ok(())
-        })?;
-        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
-        brush.SetStretch(CompositionStretch::Fill)?;
-        for ear in &self.ears {
+        let m = self.material;
+        let border = (m.border_width > 0.0).then(|| (rgba_of(m.border), m.border_width));
+        let (left, right) = m.ear_colors();
+        // Cada orelha tem a sua superfície (com gradiente horizontal, as cores diferem); a da
+        // direita continua sendo a da esquerda espelhada.
+        for (ear, color) in self.ears.iter().zip([left, right]) {
+            let surface = self.graphics.surface(width, height)?;
+            let color = rgba_of(color);
+            self.graphics.draw(&surface, k, |dc, _, _| {
+                // Coordenadas em DIPs: converte as medidas em px.
+                let (pad, r, overlap) = (EAR_PAD / k, side / k, EAR_OVERLAP / k);
+                Graphics::fill_ear(dc, pad, pad, r, color)?;
+                let brush = unsafe { dc.CreateSolidColorBrush(&color, None)? };
+                unsafe { dc.FillRectangle(&rect(pad + r, pad, overlap, r), &brush) };
+                if let Some((border, width)) = border {
+                    Graphics::stroke_ear(dc, pad, pad, r, width, border)?;
+                }
+                Ok(())
+            })?;
+            let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+            brush.SetStretch(CompositionStretch::Fill)?;
             ear.SetBrush(&brush)?;
             ear.SetSize(Vector2 { X: width, Y: height })?;
+            ear.SetIsVisible(m.ears)?;
         }
         Ok(())
     }
@@ -348,16 +397,91 @@ impl Island {
         Ok(())
     }
 
-    /// Troca opacidade e blur ao vivo (tela de configurações).
+    /// Troca o material ao vivo (tela de configurações, tema).
     pub fn set_material(&mut self, material: Material) -> Result<()> {
         if material == self.material {
             return Ok(());
         }
-        let alpha_changed = material.alpha != self.material.alpha;
+        let old = self.material;
         self.material = material;
         self.set_blur(material.blur)?;
-        if alpha_changed {
+        if material.alpha != old.alpha {
             self.shell.SetOpacity(material.alpha as f32 / 255.0)?;
+        }
+        let looks = |m: &Material| (m.background, m.background_end, m.gradient, m.border, m.border_width.to_bits(), m.ears);
+        if looks(&material) != looks(&old) {
+            self.apply_brushes()?;
+            self.build_ears()?;
+        }
+        if material.expanded_radius != old.expanded_radius || material.border_width != old.border_width {
+            self.apply_layout()?;
+        } else if looks(&material) != looks(&old) {
+            self.place_gradient(None)?;
+        }
+        Ok(())
+    }
+
+    /// O tema mudou: material, cantos, fontes e cores do conteúdo.
+    pub fn set_theme(&mut self, material: Material) -> Result<()> {
+        self.scene.set_theme()?;
+        self.sync_sizes();
+        self.material = Material { ears: !material.ears, ..material }; // força redesenhar
+        self.set_material(material)?;
+        self.apply_layout()
+    }
+
+    /// Pincéis do preenchimento e do contorno.
+    fn apply_brushes(&mut self) -> Result<()> {
+        let c = &self.compositor;
+        let m = self.material;
+        if m.gradient == Gradient::Solid {
+            self.gradient = None;
+            self.fill_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui(m.background))?)?;
+        } else {
+            let brush = c.CreateLinearGradientBrush()?;
+            brush.SetMappingMode(CompositionMappingMode::Absolute)?;
+            let stops = brush.ColorStops()?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui(m.background))?)?;
+            stops.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui(m.background_end))?)?;
+            self.fill_shape.SetFillBrush(&brush)?;
+            self.gradient = Some(brush);
+        }
+        if m.border_width > 0.0 {
+            self.border_shape.SetFillBrush(&c.CreateColorBrushWithColor(ui(m.border))?)?;
+        } else {
+            self.border_shape.SetFillBrush(None)?;
+        }
+        Ok(())
+    }
+
+    /// Pontas do gradiente (px da janela) para a forma: vertical do fim das orelhas até o fundo
+    /// da ilha (as orelhas ficam na cor de cima); horizontal de uma lateral à outra.
+    fn gradient_points(&self, s: Shape) -> (Vector2, Vector2) {
+        match self.material.gradient {
+            Gradient::Horizontal => (Vector2 { X: s.x, Y: 0.0 }, Vector2 { X: s.x + s.w, Y: 0.0 }),
+            _ => {
+                let top = if self.material.ears { self.ear_size() } else { 0.0 };
+                (Vector2 { X: 0.0, Y: top }, Vector2 { X: 0.0, Y: (s.y + s.h).max(top + 1.0) })
+            }
+        }
+    }
+
+    /// Leva as pontas do gradiente à forma atual (com mola, ou na hora).
+    fn place_gradient(&self, spring: Option<Spring>) -> Result<()> {
+        let Some(brush) = &self.gradient else { return Ok(()) };
+        let (start, end) = self.gradient_points(self.current_shape());
+        for (property, point) in [("StartPoint", start), ("EndPoint", end)] {
+            match spring {
+                Some(spring) => spring_to(&self.compositor, brush, property, Value::Vec2(point), spring)?,
+                None => {
+                    stop(brush, property)?;
+                    if property == "StartPoint" {
+                        brush.SetStartPoint(point)?;
+                    } else {
+                        brush.SetEndPoint(point)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -382,7 +506,7 @@ impl Island {
 
     pub fn shape(&self, expanded: bool) -> Shape {
         if expanded {
-            self.metrics.shape(self.metrics.expanded_w, self.expanded_h, EXPANDED_RADIUS)
+            self.metrics.shape(self.metrics.expanded_w, self.expanded_h, self.material.expanded_radius)
         } else {
             self.metrics.shape(self.compact.0, self.compact.1, self.compact.2)
         }
@@ -402,14 +526,22 @@ impl Island {
         ]
     }
 
-    /// (geometria, offset, tamanho, raio) do preenchimento e do recorte 1 px para dentro.
+    /// (geometria, offset, tamanho, raio) do preenchimento, do recorte 1 px para dentro e do
+    /// contorno (o corpo inflado pela espessura, nas laterais e embaixo).
     fn geometry_targets(
         &self,
         s: Shape,
-    ) -> [(&CompositionRoundedRectangleGeometry, Vector2, Vector2, f32); 2] {
+    ) -> [(&CompositionRoundedRectangleGeometry, Vector2, Vector2, f32); 3] {
         let (offset, size) = s.geometry();
         let inset = 1.0;
+        let b = (self.material.border_width * self.metrics.scale).max(0.0);
         [
+            (
+                &self.border_geometry,
+                Vector2 { X: offset.X - b, Y: offset.Y },
+                Vector2 { X: size.X + b * 2.0, Y: size.Y + b },
+                s.radius + b,
+            ),
             (&self.fill_geometry, offset, size, s.radius),
             (
                 &self.clip_geometry,
@@ -568,6 +700,7 @@ impl Island {
             stop(ear, "Offset")?;
             ear.SetOffset(offset)?;
         }
+        self.place_gradient(None)?;
         let opacity = if self.visible { 1.0 } else { 0.0 };
         for visual in [&self.content, &self.backdrop_box] {
             stop(visual, "Opacity")?;
@@ -589,6 +722,7 @@ impl Island {
         for (ear, offset) in self.ears.iter().zip(self.ear_offsets(s)) {
             spring_to(c, ear, "Offset", Value::Vec3(offset), spring)?;
         }
+        self.place_gradient(Some(spring))?;
         self.layout_scene(Some(spring))
     }
 

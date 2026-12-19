@@ -11,6 +11,7 @@ mod render;
 mod scene;
 mod settings;
 mod textedit;
+mod theme;
 mod tooltip;
 mod tray;
 mod window;

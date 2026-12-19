@@ -248,6 +248,8 @@ pub struct Config {
     /// Blur do que está atrás da ilha.
     pub blur: bool,
     pub animation: AnimationSpeed,
+    /// Tema da ilha: id de um pronto (`"dracula"`) ou do usuário (`"user:<slug>"`).
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -279,6 +281,7 @@ impl Default for Config {
             opacity: 1.0,
             blur: false,
             animation: AnimationSpeed::Normal,
+            theme: crate::theme::DEFAULT_ID.to_string(),
         }
     }
 }
@@ -383,6 +386,11 @@ impl Config {
             "opacity" => self.opacity = value.float().unwrap_or(d.opacity),
             "blur" => self.blur = value.bool().unwrap_or(d.blur),
             "animation" => self.animation = value.choice().unwrap_or(d.animation),
+            "theme" => {
+                if let Value::Str(s) = value {
+                    self.theme = if s.trim().is_empty() { d.theme } else { s.trim().to_string() };
+                }
+            }
             _ => {} // chave desconhecida (de outra versão): ignora
         }
     }
@@ -453,6 +461,7 @@ impl Config {
             format!("opacity = {:.2}", self.opacity),
             format!("blur = {}", self.blur),
             format!("animation = {}  # smooth | normal | fast | off", q(self.animation.key())),
+            format!("theme = {}  # pronto (\"dracula\", \"github-light\"...) ou \"user:<arquivo>\" de themes\\", q(&self.theme)),
         ];
         let mut text = lines.join("\n");
         text.push('\n');
@@ -592,6 +601,7 @@ mod tests {
         c.trigger_zone = TriggerZone::Custom;
         c.animation = AnimationSpeed::Off;
         c.opacity = 0.8;
+        c.theme = "user:meu-tema".into();
         let mut back = Config::default();
         for (k, v) in parse_lines(&c.to_toml()) {
             back.set_key(&k, &v);

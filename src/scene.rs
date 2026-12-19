@@ -37,10 +37,10 @@ use crate::compositor::{animation_factor, spring_to, stop, tween_to, Spring, Val
 use crate::island::Shape;
 use crate::plugins::{Content, Placed};
 use crate::render::{rect, rgba, Graphics};
+use crate::theme::{self, Rgba};
 
 // Medidas (DIPs).
 pub const COMPACT_H: f32 = 34.0;
-pub const COMPACT_RADIUS: f32 = 14.0;
 pub const IDLE_W: f32 = 248.0;
 /// Largura padrão da expandida (a real vem da configuração).
 pub const EXPANDED_W: f32 = 520.0;
@@ -60,7 +60,6 @@ const CENTER_GAP: f32 = 390.0;
 const ITEM_GAP: f32 = 8.0;
 /// Folga extra de cada lado quando o conteúdo de um lado só fica centralizado.
 const CENTERED_PAD: f32 = 14.0;
-const ALERT_RADIUS: f32 = 22.0;
 const ALERT_MIN_W: f32 = 330.0;
 const ALERT_MAX_W: f32 = 580.0;
 const ALERT_PAD: f32 = 16.0;
@@ -238,31 +237,25 @@ fn glyph(s: &str) -> String {
     s.to_string()
 }
 
-/// "#RRGGBB", "#RRGGBBAA", "dim", "accent".
+/// Cor mandada por um plugin: `#RRGGBB`, `#RRGGBBAA` ou um token do tema (`text`, `dim`,
+/// `accent`, `green`…, ver `Theme::token`). As literais são adaptadas ao tema, se ligado.
+/// `default` já vem nas cores do tema.
 pub fn parse_color(s: Option<&str>, default: (u8, u8, u8, f32)) -> (u8, u8, u8, f32) {
     let Some(s) = s.map(str::trim) else { return default };
-    match s {
-        "dim" => return (255, 255, 255, 0.55),
-        "white" => return (255, 255, 255, 0.95),
-        "accent" => {
-            let (r, g, b) = crate::settings::accent_rgb();
-            return (r, g, b, 1.0);
-        }
-        _ => {}
-    }
-    let hex = s.trim_start_matches('#');
-    let byte = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
-    match hex.len() {
-        6 => match (byte(0), byte(2), byte(4)) {
-            (Some(r), Some(g), Some(b)) => (r, g, b, 1.0),
-            _ => default,
-        },
-        8 => match (byte(0), byte(2), byte(4), byte(6)) {
-            (Some(r), Some(g), Some(b), Some(a)) => (r, g, b, a as f32 / 255.0),
-            _ => default,
-        },
-        _ => default,
-    }
+    theme::with(|t| match t.token(s) {
+        Some(c) => c.tuple(),
+        None => Rgba::parse(s).map_or(default, |c| t.adapt(c).tuple()),
+    })
+}
+
+/// Cor neutra da própria ilha (pensada em branco sobre preto), nas cores do tema.
+fn neutral(r: u8, g: u8, b: u8, a: f32) -> (u8, u8, u8, f32) {
+    theme::with(|t| t.neutral(Rgba::from_tuple((r, g, b, a))).tuple())
+}
+
+/// Cor de um papel do tema (ex.: `|c| c.track`).
+fn role(f: impl FnOnce(&theme::Colors) -> Rgba) -> (u8, u8, u8, f32) {
+    theme::with(|t| f(&t.colors).tuple())
 }
 
 fn d2d(c: (u8, u8, u8, f32)) -> D2D1_COLOR_F {
@@ -273,24 +266,41 @@ fn ui_color(c: (u8, u8, u8, f32)) -> Color {
     Color { A: (c.3.clamp(0.0, 1.0) * 255.0).round() as u8, R: c.0, G: c.1, B: c.2 }
 }
 
-/// Cor de um medidor pelo nível: verde → amarelo → laranja → vermelho.
+/// Cor de um medidor pelo nível: verde → amarelo → laranja → vermelho (do tema).
 fn level_color(v: f32) -> (u8, u8, u8, f32) {
-    match v {
-        v if v < 0.6 => (0x34, 0xD3, 0x99, 1.0),
-        v if v < 0.8 => (0xFB, 0xBF, 0x24, 1.0),
-        v if v < 0.9 => (0xFB, 0x92, 0x3C, 1.0),
-        _ => (0xF8, 0x71, 0x71, 1.0),
-    }
+    role(|c| match v {
+        v if v < 0.6 => c.green,
+        v if v < 0.8 => c.yellow,
+        v if v < 0.9 => c.orange,
+        _ => c.red,
+    })
 }
 
 fn text_default(style: TextStyle) -> (u8, u8, u8, f32) {
-    match style {
-        TextStyle::Title | TextStyle::Big => (255, 255, 255, 0.96),
-        TextStyle::Body => (255, 255, 255, 0.86),
-        TextStyle::Label => (255, 255, 255, 0.9),
-        TextStyle::Caption => (255, 255, 255, 0.56),
-        TextStyle::Mono => (255, 255, 255, 0.8),
+    theme::with(|t| {
+        match style {
+            TextStyle::Title | TextStyle::Big => t.text(0.96),
+            TextStyle::Body => t.text(0.86),
+            TextStyle::Label => t.text(0.9),
+            TextStyle::Caption => t.colors.text_secondary,
+            TextStyle::Mono => t.text(0.8),
+        }
+        .tuple()
+    })
+}
+
+/// Ícone sem cor própria.
+fn icon_default() -> (u8, u8, u8, f32) {
+    role(|c| c.icon)
+}
+
+/// Fontes (títulos, texto) do tema; sem fonte escolhida ou não instalada, Segoe UI Variable.
+pub fn theme_fonts(g: &Graphics) -> (String, String) {
+    let font = theme::with(|t| t.font.clone());
+    if !font.is_empty() && g.has_font(&font) {
+        return (font.clone(), font);
     }
+    ("Segoe UI Variable Display".into(), "Segoe UI Variable Text".into())
 }
 
 fn ticks(seconds: f32) -> TimeSpan {
@@ -362,7 +372,7 @@ impl Scene {
             content: Content::default(),
             alert: None,
             palette_hint: String::new(),
-            compact: (IDLE_W, COMPACT_H, COMPACT_RADIUS),
+            compact: (IDLE_W, COMPACT_H, theme::with(|t| t.compact_radius)),
             expanded_h: MIN_EXPANDED_H,
             expanded_w: EXPANDED_W,
             compact_max: COMPACT_MAX_W,
@@ -382,8 +392,8 @@ impl Scene {
 
     fn make_fonts(&mut self) -> Result<()> {
         let g = &self.g;
-        let display = "Segoe UI Variable Display";
-        let text = "Segoe UI Variable Text";
+        let (display, text) = theme_fonts(g);
+        let (display, text) = (display.as_str(), text.as_str());
         let mono = if g.has_font("Cascadia Mono") { "Cascadia Mono" } else { "Consolas" };
         let spec: [(TextStyle, &str, f32, DWRITE_FONT_WEIGHT); 6] = [
             (TextStyle::Title, display, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD),
@@ -650,6 +660,26 @@ impl Scene {
         Ok(())
     }
 
+    /// O tema mudou: fontes, cores e cantos novos, então recria tudo (sem animação).
+    pub fn set_theme(&mut self) -> Result<()> {
+        for (_, elem) in self.elems.drain() {
+            if let Some(layer) = self.layers.get(&elem.layer) {
+                let _ = layer.Children()?.Remove(&elem.visual);
+            }
+        }
+        if let Some((ring, _)) = self.focus_ring.take() {
+            let _ = self.layers[&LayerId::Expanded].Children()?.Remove(&ring);
+        }
+        self.fonts.styles.clear();
+        self.make_fonts()?;
+        self.rebuild(false)?;
+        // O foco (se havia) volta no anel novo.
+        if self.focus.is_some() {
+            self.update_focus_ring(false)?;
+        }
+        Ok(())
+    }
+
     fn header(&self) -> Node {
         use island_sdk::ui::*;
         let (time, date) = clock_text();
@@ -680,7 +710,7 @@ impl Scene {
         use island_sdk::ui::*;
         let mut texts = vec![text(alert.title.clone(), TextStyle::Label)];
         if !alert.body.is_empty() {
-            let mut body = text_color(alert.body.clone(), TextStyle::Caption, "#FFFFFFB0");
+            let mut body = text_color(alert.body.clone(), TextStyle::Caption, "text:0.69");
             if let NodeKind::Text { lines, .. } = &mut body.kind {
                 *lines = Some(2);
             }
@@ -751,7 +781,7 @@ impl Scene {
             tight(lw, rw).max(IDLE_W).min(max_w.max(IDLE_W))
         };
         let mut compact_h = COMPACT_H;
-        let mut radius = COMPACT_RADIUS;
+        let mut radius = theme::with(|t| t.compact_radius);
         // Só um lado tem conteúdo (ex.: medidores sem mídia): em vez de deixar o outro lado
         // vazio, centraliza tudo numa ilha do tamanho do conteúdo.
         let one_side = left.is_empty() != right.is_empty();
@@ -796,7 +826,7 @@ impl Scene {
             alert_hit = alert.action.clone().map(|a| (plugin.clone(), a, R { x: 0.0, y: 0.0, w, h: h_total }));
             compact_w = w;
             compact_h = h_total;
-            radius = ALERT_RADIUS;
+            radius = theme::with(|t| t.alert_radius());
         }
 
         // --- Expandida: cabeçalho + seções empilhadas.
@@ -966,8 +996,8 @@ impl Scene {
                 let track = c.CreateEllipseGeometry()?;
                 let arc = c.CreateEllipseGeometry()?;
                 let track_shape = c.CreateSpriteShapeWithGeometry(&track)?;
-                track_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(Color { A: 0x2E, R: 255, G: 255, B: 255 })?)?;
-                let brush = c.CreateColorBrushWithColor(Color { A: 255, R: 0x34, G: 0xD3, B: 0x99 })?;
+                track_shape.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(role(|c| c.track)))?)?;
+                let brush = c.CreateColorBrushWithColor(ui_color(level_color(0.0)))?;
                 let arc_shape = c.CreateSpriteShapeWithGeometry(&arc)?;
                 arc_shape.SetStrokeBrush(&brush)?;
                 arc_shape.SetStrokeStartCap(CompositionStrokeCap::Round)?;
@@ -983,11 +1013,11 @@ impl Scene {
             NodeKind::Progress { height, seekable, .. } => {
                 let track = c.CreateSpriteVisual()?;
                 let rail = c.CreateSpriteVisual()?;
-                rail.SetBrush(&c.CreateColorBrushWithColor(Color { A: 0x30, R: 255, G: 255, B: 255 })?)?;
+                rail.SetBrush(&c.CreateColorBrushWithColor(ui_color(role(|c| c.track)))?)?;
                 let geo = c.CreateRoundedRectangleGeometry()?;
                 rail.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
                 let fill = c.CreateSpriteVisual()?;
-                let brush = c.CreateColorBrushWithColor(Color { A: 0xE6, R: 255, G: 255, B: 255 })?;
+                let brush = c.CreateColorBrushWithColor(ui_color(neutral(255, 255, 255, 0.9)))?;
                 fill.SetBrush(&brush)?;
                 fill.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
                 fill.SetScale(Vector3 { X: 0.0, Y: 1.0, Z: 1.0 })?;
@@ -995,7 +1025,7 @@ impl Scene {
                 track.Children()?.InsertAtTop(&rail)?;
                 let knob = if *seekable {
                     let knob = c.CreateSpriteVisual()?;
-                    knob.SetBrush(&c.CreateColorBrushWithColor(Color { A: 255, R: 255, G: 255, B: 255 })?)?;
+                    knob.SetBrush(&c.CreateColorBrushWithColor(ui_color(role(|c| c.text.opaque())))?)?;
                     let kgeo = c.CreateRoundedRectangleGeometry()?;
                     knob.SetClip(&c.CreateGeometricClipWithGeometry(&kgeo)?)?;
                     // O marcador acompanha o fim do preenchimento (inclusive enquanto ele anda
@@ -1016,7 +1046,7 @@ impl Scene {
                 Body::Progress { track, rail, geo, fill, brush, knob, bar_h: *height }
             }
             NodeKind::Equalizer { .. } => {
-                let brush = c.CreateColorBrushWithColor(Color { A: 255, R: 0xF2, G: 0xF2, B: 0xF7 })?;
+                let brush = c.CreateColorBrushWithColor(ui_color(neutral(0xF2, 0xF2, 0xF7, 1.0)))?;
                 let mut bars = Vec::new();
                 for _ in 0..4 {
                     let bar = c.CreateSpriteVisual()?;
@@ -1030,7 +1060,7 @@ impl Scene {
             }
             NodeKind::Button { style, .. } => {
                 let bg = c.CreateSpriteVisual()?;
-                let bg_brush = c.CreateColorBrushWithColor(Color { A: 255, R: 255, G: 255, B: 255 })?;
+                let bg_brush = c.CreateColorBrushWithColor(ui_color(neutral(255, 255, 255, 1.0)))?;
                 bg.SetBrush(&bg_brush)?;
                 let geo = c.CreateRoundedRectangleGeometry()?;
                 bg.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
@@ -1073,7 +1103,7 @@ impl Scene {
             }
             NodeKind::Dot { .. } => {
                 let sprite = c.CreateSpriteVisual()?;
-                let brush = c.CreateColorBrushWithColor(Color { A: 255, R: 255, G: 255, B: 255 })?;
+                let brush = c.CreateColorBrushWithColor(ui_color(neutral(255, 255, 255, 0.9)))?;
                 sprite.SetBrush(&brush)?;
                 let geo = c.CreateRoundedRectangleGeometry()?;
                 sprite.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
@@ -1149,14 +1179,14 @@ impl Scene {
         };
         let ring_value_format = match kind {
             NodeKind::Ring { size, .. } if *size >= 36.0 => Some(self.g.text_format(
-                "Segoe UI Variable Display",
+                &theme_fonts(&self.g).0,
                 (size * 0.26).clamp(10.0, 18.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
             )?),
             // Anel pequeno com valor no miolo (ex.: "42%" num anel de 24 px).
             NodeKind::Ring { size, label: Some(_), .. } => Some(self.g.text_format(
-                "Segoe UI Variable Text",
+                &theme_fonts(&self.g).1,
                 (size * 0.34).clamp(7.0, 11.0),
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -1190,7 +1220,7 @@ impl Scene {
                 let recreated = Self::ensure_surface(&g, &c, sprite, surface, &mut elem.px, w, h, s, true)?;
                 if redraw || recreated {
                     let format = format.unwrap();
-                    let color = d2d(parse_color(color.as_deref(), (255, 255, 255, 0.92)));
+                    let color = d2d(parse_color(color.as_deref(), icon_default()));
                     let text = glyph(gl);
                     g.draw(surface, s, |dc, w, h| Graphics::draw_text(dc, &format, &text, rect(0.0, 0.0, w, h), color))?;
                 }
@@ -1198,8 +1228,9 @@ impl Scene {
             (Body::Drawn { sprite, surface }, NodeKind::Svg { data, .. }) => {
                 let recreated = Self::ensure_surface(&g, &c, sprite, surface, &mut elem.px, w, h, s, true)?;
                 if redraw || recreated {
+                    let data = theme::with(|t| t.adapt_svg(data).into_owned());
                     g.draw(surface, s, |dc, w, h| {
-                        let _ = Graphics::draw_svg(dc, data, w, h);
+                        let _ = Graphics::draw_svg(dc, &data, w, h);
                         Ok(())
                     })?;
                 }
@@ -1222,7 +1253,7 @@ impl Scene {
                         },
                         (Some(img), None) => Graphics::draw_cover(dc, img, w, h),
                         (None, _) => unsafe {
-                            let bg = dc.CreateSolidColorBrush(&rgba(0x2A, 0x2A, 0x32, 1.0), None)?;
+                            let bg = dc.CreateSolidColorBrush(&d2d(role(|c| c.surface)), None)?;
                             dc.FillRectangle(&rect(0.0, 0.0, w, h), &bg);
                             Ok(())
                         },
@@ -1251,23 +1282,24 @@ impl Scene {
                 if redraw || recreated {
                     let size = *size;
                     let icon_text = icon.as_deref().map(glyph);
+                    let (value_c, icon_c, caption_c) = (d2d(neutral(255, 255, 255, 0.95)), d2d(neutral(255, 255, 255, 0.85)), d2d(neutral(255, 255, 255, 0.6)));
                     g.draw(surface, s, |dc, w, _| {
                         let ring = rect((w - size) / 2.0, 0.0, size, size);
                         if let Some(label) = label {
                             let f = ring_value_format.as_ref().unwrap_or(&label_format);
-                            Graphics::draw_text(dc, f, label, ring, rgba(255, 255, 255, 0.95))?;
+                            Graphics::draw_text(dc, f, label, ring, value_c)?;
                         } else if let (Some(text), Some(f)) = (&icon_text, &format) {
-                            Graphics::draw_text(dc, f, text, ring, rgba(255, 255, 255, 0.85))?;
+                            Graphics::draw_text(dc, f, text, ring, icon_c)?;
                         }
                         if let (Some(caption), Some(text), Some(f), Some(_)) = (caption, &icon_text, &format, label) {
                             // Ícone + legenda, centralizados juntos embaixo do anel.
                             let total = CAPTION_ICON + 4.0 + caption_w;
                             let x0 = ((w - total) / 2.0).max(0.0);
-                            Graphics::draw_text(dc, f, text, rect(x0, size + 2.0, CAPTION_ICON, 16.0), rgba(255, 255, 255, 0.6))?;
-                            Graphics::draw_text(dc, &caption_format, caption, rect(x0 + CAPTION_ICON + 4.0, size + 2.0, caption_w + 2.0, 16.0), rgba(255, 255, 255, 0.6))?;
+                            Graphics::draw_text(dc, f, text, rect(x0, size + 2.0, CAPTION_ICON, 16.0), caption_c)?;
+                            Graphics::draw_text(dc, &caption_format, caption, rect(x0 + CAPTION_ICON + 4.0, size + 2.0, caption_w + 2.0, 16.0), caption_c)?;
                         } else if let Some(caption) = caption {
                             unsafe { caption_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
-                            Graphics::draw_text(dc, &caption_format, caption, rect(0.0, size + 2.0, w, 16.0), rgba(255, 255, 255, 0.6))?;
+                            Graphics::draw_text(dc, &caption_format, caption, rect(0.0, size + 2.0, w, 16.0), caption_c)?;
                             unsafe { caption_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)? };
                         }
                         Ok(())
@@ -1277,7 +1309,7 @@ impl Scene {
             (Body::Progress { fill, brush, .. }, NodeKind::Progress { value, rate, color, .. }) => {
                 // Sendo arrastada: a posição é a do dedo, não a do plugin.
                 if redraw && self.seeking.as_deref() != Some(key) {
-                    brush.SetColor(ui_color(parse_color(color.as_deref(), (255, 255, 255, 0.9))))?;
+                    brush.SetColor(ui_color(parse_color(color.as_deref(), neutral(255, 255, 255, 0.9))))?;
                     stop(&*fill, "Scale.X")?;
                     let v = value.clamp(0.0, 1.0);
                     fill.SetScale(Vector3 { X: v, Y: 1.0, Z: 1.0 })?;
@@ -1292,7 +1324,7 @@ impl Scene {
                 }
             }
             (Body::Equalizer { bars, brush, playing: shown }, NodeKind::Equalizer { playing, color, .. }) => {
-                brush.SetColor(ui_color(parse_color(color.as_deref(), (0xF2, 0xF2, 0xF7, 1.0))))?;
+                brush.SetColor(ui_color(parse_color(color.as_deref(), neutral(0xF2, 0xF2, 0xF7, 1.0))))?;
                 if *shown != Some(*playing) {
                     *shown = Some(*playing);
                     const PATTERNS: [[f32; 6]; 4] = [
@@ -1315,8 +1347,8 @@ impl Scene {
                 *st = *style;
                 if redraw || recreated {
                     let dark = *style == ButtonStyle::Filled;
-                    let fg = d2d(parse_color(color.as_deref(), if dark { (0x10, 0x10, 0x14, 1.0) } else { (255, 255, 255, 0.92) }));
-                    bg_brush.SetColor(if dark { Color { A: 255, R: 0xF2, G: 0xF2, B: 0xF5 } } else { Color { A: 255, R: 255, G: 255, B: 255 } })?;
+                    let fg = d2d(parse_color(color.as_deref(), if dark { neutral(0x10, 0x10, 0x14, 1.0) } else { icon_default() }));
+                    bg_brush.SetColor(ui_color(if dark { neutral(0xF2, 0xF2, 0xF5, 1.0) } else { neutral(255, 255, 255, 1.0) }))?;
                     let icon_text = icon.as_deref().map(glyph);
                     let size = *size;
                     g.draw(surface, s, |dc, w, h| {
@@ -1378,7 +1410,7 @@ impl Scene {
                 }
             }
             (Body::Dot { sprite, brush, pulse: shown, .. }, NodeKind::Dot { color, pulse, .. }) => {
-                brush.SetColor(ui_color(parse_color(color.as_deref(), (255, 255, 255, 0.9))))?;
+                brush.SetColor(ui_color(parse_color(color.as_deref(), neutral(255, 255, 255, 0.9))))?;
                 if *shown != Some(*pulse) {
                     *shown = Some(*pulse);
                     if *pulse && animation_factor().is_some() {
@@ -1652,7 +1684,7 @@ impl Scene {
             shape.SetSize(Vector2 { X: 4000.0, Y: 4000.0 })?;
             let geo = c.CreateRoundedRectangleGeometry()?;
             let sprite = c.CreateSpriteShapeWithGeometry(&geo)?;
-            sprite.SetStrokeBrush(&c.CreateColorBrushWithColor(Color { A: 0xD8, R: 0x60, G: 0xCD, B: 0xFF })?)?;
+            sprite.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(theme::with(|t| t.accent_or(Rgba::new(0x60, 0xCD, 0xFF, 0xD8)).tuple())))?)?;
             sprite.SetStrokeThickness(2.0 * self.scale)?;
             shape.Shapes()?.Append(&sprite)?;
             shape.SetOpacity(0.0)?;

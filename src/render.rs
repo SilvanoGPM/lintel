@@ -6,7 +6,7 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Composition::{CompositionDrawingSurface, CompositionGraphicsDevice, Compositor};
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_RECT_F, D2D_SIZE_F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -171,7 +171,65 @@ impl Graphics {
         Ok(())
     }
 
+    /// Contorno da orelha de `fill_ear`: o arco por dentro da curva (do lado de fora da ilha),
+    /// com `width` de espessura. Embaixo ele termina na lateral do corpo, exatamente sobre a
+    /// faixa do contorno do corpo (`width` para fora dela), então a linha segue sem emenda.
+    pub fn stroke_ear(dc: &ID2D1DeviceContext, x: f32, y: f32, r: f32, width: f32, color: D2D1_COLOR_F) -> Result<()> {
+        use windows_numerics::Vector2 as P;
+        let width = width.min(r);
+        let rho = r - width / 2.0;
+        unsafe {
+            let factory = dc.GetFactory()?;
+            let path = factory.CreatePathGeometry()?;
+            let sink = path.Open()?;
+            // Do topo do círculo (centro em (x, y + r)) até a ponta da direita.
+            sink.BeginFigure(P { X: x, Y: y + r - rho }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: P { X: x + rho, Y: y + r },
+                size: D2D_SIZE_F { width: rho, height: rho },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            // Um pouco além da junção, para cobrir o arredondamento da ponta.
+            sink.AddLine(P { X: x + rho, Y: y + r + 1.0 });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            let brush = dc.CreateSolidColorBrush(&color, None)?;
+            dc.DrawGeometry(&path, &brush, width, None);
+        }
+        Ok(())
+    }
+
     /// A fonte está instalada no sistema?
+    /// Famílias de fonte instaladas (nome em inglês quando houver), em ordem alfabética.
+    pub fn font_families(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        unsafe {
+            let mut collection = None;
+            if self.dwrite.GetSystemFontCollection(&mut collection, false).is_err() {
+                return out;
+            }
+            let Some(collection) = collection else { return out };
+            for i in 0..collection.GetFontFamilyCount() {
+                let Ok(names) = collection.GetFontFamily(i).and_then(|f| f.GetFamilyNames()) else { continue };
+                let (mut index, mut exists) = (0u32, windows::core::BOOL::from(false));
+                let _ = names.FindLocaleName(windows::core::w!("en-us"), &mut index, &mut exists);
+                if !exists.as_bool() {
+                    index = 0;
+                }
+                let Ok(len) = names.GetStringLength(index) else { continue };
+                let mut buf = vec![0u16; len as usize + 1];
+                if names.GetString(index, &mut buf).is_ok() {
+                    out.push(String::from_utf16_lossy(&buf[..len as usize]));
+                }
+            }
+        }
+        out.sort_by_key(|s| s.to_lowercase());
+        out.dedup();
+        out
+    }
+
     pub fn has_font(&self, family: &str) -> bool {
         unsafe {
             let mut collection = None;
