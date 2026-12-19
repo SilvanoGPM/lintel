@@ -49,7 +49,8 @@ use crate::config::{
 };
 use crate::plugins::RunState;
 use crate::render::{rect, rgba, Graphics};
-use crate::textedit::{Key, TextEdit};
+use crate::textedit::{self, Key, TextEdit};
+use crate::theme::{self, Gradient, Rgba, Theme};
 use crate::tray;
 use crate::window::{self, MonitorDesc};
 use island_sdk::{json, Map, SettingDef, SettingKind, SettingOption, Value};
@@ -87,6 +88,13 @@ const SLIDER_W: f32 = 210.0;
 /// Largura do rótulo de valor à esquerda dos sliders.
 const VALUE_W: f32 = 92.0;
 const TOGGLE_W: f32 = 40.0;
+/// Galeria de temas: colunas, altura dos cartões e espaço entre eles.
+const GRID_COLS: usize = 4;
+const CARD_H: f32 = 96.0;
+const CARD_GAP: f32 = 10.0;
+/// Linha de cor: campo hexadecimal e amostra.
+const COLOR_FIELD_W: f32 = 112.0;
+const SWATCH_W: f32 = 44.0;
 const TOGGLE_H: f32 = 20.0;
 
 const WM_SETTINGS_REFRESH: u32 = WM_APP + 20;
@@ -118,6 +126,8 @@ enum Page {
     Plugin(u16),
     /// Um item de uma lista de um plugin: (plugin, configuração, item).
     PluginItem(u16, u16, u16),
+    /// Editor do tema em uso (dentro de Aparência).
+    ThemeEditor,
 }
 
 impl Page {
@@ -134,6 +144,7 @@ impl Page {
     fn index(self) -> usize {
         match self {
             Page::Plugin(_) | Page::PluginItem(..) => Self::ALL.len() - 1,
+            Page::ThemeEditor => Page::Appearance.index(),
             page => Self::ALL.iter().position(|p| *p == page).unwrap_or(0),
         }
     }
@@ -145,7 +156,7 @@ impl Page {
             Page::Behavior => "Comportamento",
             Page::Shortcut => "Atalho",
             Page::Position => "Posição",
-            Page::Appearance => "Aparência",
+            Page::Appearance | Page::ThemeEditor => "Aparência",
             Page::Plugins | Page::Plugin(_) | Page::PluginItem(..) => "Plugins",
         }
     }
@@ -158,6 +169,7 @@ impl Page {
             Page::Shortcut => "Atalho de teclado",
             Page::Position => "Posição",
             Page::Appearance => "Aparência",
+            Page::ThemeEditor => "Personalizar tema",
             Page::Plugins | Page::Plugin(_) | Page::PluginItem(..) => "Plugins",
         }
     }
@@ -169,7 +181,7 @@ impl Page {
             Page::Behavior => "\u{E7C4}",   // TaskView
             Page::Shortcut => "\u{E765}",   // KeyboardClassic
             Page::Position => "\u{E7F4}",   // TVMonitor
-            Page::Appearance => "\u{E790}", // Color
+            Page::Appearance | Page::ThemeEditor => "\u{E790}", // Color
             Page::Plugins | Page::Plugin(_) | Page::PluginItem(..) => "\u{EA86}", // Puzzle
         }
     }
@@ -185,11 +197,14 @@ impl Page {
 
     /// A ilha fica visível (e arrastável) enquanto esta página está aberta.
     fn previews(self) -> bool {
-        matches!(self, Page::Position | Page::Appearance)
+        matches!(self, Page::Position | Page::Appearance | Page::ThemeEditor)
     }
 
     fn from_name(name: &str) -> Option<Page> {
         let name = name.to_ascii_lowercase();
+        if name == "tema" {
+            return Some(Page::ThemeEditor);
+        }
         if let Some(rest) = name.strip_prefix("plugin:") {
             // `plugin:<id>` ou `plugin:<id>:<lista>:<item>` (item de uma lista).
             let mut parts = rest.split(':');
@@ -259,6 +274,38 @@ enum Field {
     ItemUp(u16, u16),
     ItemRemove(u16, u16),
     ListAdd(u16),
+    // Tema (Aparência e o editor).
+    ThemeGrid,
+    /// Cartão `i` da galeria (índice em `Settings::themes`).
+    ThemeCard(u16),
+    ThemeCustomize,
+    ThemeFile,
+    ThemeImport,
+    ThemeExport,
+    ThemeClipboard,
+    ThemeCopy,
+    ThemePaste,
+    ThemeName,
+    ThemeManage,
+    ThemeDuplicate,
+    ThemeDelete,
+    /// Cor `i` de `theme::COLOR_FIELDS`.
+    ThemeColor(u16),
+    ThemeSystemAccent,
+    ThemeGradient,
+    ThemeCompactRadius,
+    ThemeExpandedRadius,
+    ThemeEars,
+    ThemeBorder,
+    ThemeFont,
+    ThemeAdapt,
+}
+
+impl Field {
+    /// Campo do tema (texto e cores são editados no tema, não no config).
+    fn is_theme_text(self) -> bool {
+        matches!(self, Field::ThemeName | Field::ThemeColor(_))
+    }
 }
 
 impl Field {
@@ -295,6 +342,17 @@ impl Field {
             Field::PluginHotkey(_) => "\u{E765}",
             Field::InstallPlugin => "\u{E896}",
             Field::RestartPlugins => "\u{E72C}",
+            Field::ThemeGrid | Field::ThemeColor(_) | Field::ThemeSystemAccent => "\u{E790}",
+            Field::ThemeCustomize => "\u{E771}",
+            Field::ThemeFile => "\u{E8E5}",
+            Field::ThemeClipboard => "\u{E77F}",
+            Field::ThemeName => "\u{E8AC}",
+            Field::ThemeManage => "\u{E8C8}",
+            Field::ThemeGradient => "\u{E81E}",
+            Field::ThemeCompactRadius | Field::ThemeExpandedRadius | Field::ThemeEars => "\u{E740}",
+            Field::ThemeBorder => "\u{E739}",
+            Field::ThemeFont => "\u{E8D2}",
+            Field::ThemeAdapt => "\u{EA86}",
             _ => return None,
         })
     }
@@ -315,6 +373,8 @@ impl Field {
             Field::ItemRemove(a, b) => 10 << 32 | pair(a, b),
             Field::ListAdd(i) => 11 << 32 | i as u64,
             Field::PluginHotkey(i) => 12 << 32 | i as u64,
+            Field::ThemeCard(i) => 13 << 32 | i as u64,
+            Field::ThemeColor(i) => 14 << 32 | i as u64,
             // Os demais: a posição na lista (estável o bastante para animações).
             other => {
                 let simple = [
@@ -326,6 +386,12 @@ impl Field {
                     Field::Size, Field::Opacity, Field::Blur, Field::Animation, Field::PaletteHotkey,
                     Field::InstallPlugin, Field::OpenPluginsFolder, Field::RestartPlugins,
                     Field::CompactMaxWidth, Field::ExpandedWidth, Field::PinHotkey,
+                    Field::ThemeGrid, Field::ThemeCustomize, Field::ThemeFile, Field::ThemeImport,
+                    Field::ThemeExport, Field::ThemeClipboard, Field::ThemeCopy, Field::ThemePaste,
+                    Field::ThemeName, Field::ThemeManage, Field::ThemeDuplicate, Field::ThemeDelete,
+                    Field::ThemeSystemAccent, Field::ThemeGradient, Field::ThemeCompactRadius,
+                    Field::ThemeExpandedRadius, Field::ThemeEars, Field::ThemeBorder, Field::ThemeFont,
+                    Field::ThemeAdapt,
                 ];
                 simple.iter().position(|f| *f == other).unwrap_or(999) as u64 + 1
             }
@@ -372,6 +438,11 @@ enum Pick {
     ListAdd { plugin: u16, setting: u16, key: String, folder: bool, filter: Option<String> },
     /// Menu de um `Select`: grava a opção escolhida no campo.
     Select { field: Field, options: Vec<SettingOption>, current: String },
+    /// Tema: importar um .json, exportar o em uso, escolher uma cor ou a fonte.
+    ThemeImport,
+    ThemeExport,
+    ThemeColor(u16),
+    ThemeFont,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -400,6 +471,10 @@ enum Control {
     /// Campo de texto (com botão "Procurar…" para caminhos).
     Text { value: String, placeholder: String, browse: bool },
     Hotkey(HotkeyKind),
+    /// Galeria de temas (cartões em grade, abaixo do título).
+    ThemeGrid,
+    /// Amostra (abre o seletor de cores) + campo hexadecimal.
+    Color(String),
     /// Só texto (cabeçalho de lista).
     None,
 }
@@ -429,6 +504,8 @@ enum Hit {
     Chip(Field, usize),
     Text(Field),
     Browse(Field),
+    /// Amostra de cor (abre o seletor do Windows).
+    Swatch(Field),
     Back,
 }
 
@@ -540,6 +617,8 @@ struct Settings {
     pick: Option<Pick>,
     /// Aviso no topo da página (texto, erro?).
     notice: Option<(String, bool)>,
+    /// Temas da galeria (prontos + do usuário), relidos ao entrar em Aparência.
+    themes: Vec<theme::Entry>,
 }
 
 thread_local! {
@@ -625,11 +704,23 @@ pub fn search_entries() -> Vec<(String, String, Vec<String>)> {
                 Page::Behavior => &["expandir", "clique", "sempre visível", "música", "tocando"][..],
                 Page::Shortcut => &["atalho", "tecla", "hotkey", "teclado", "paleta", "combinação"][..],
                 Page::Position => &["posição", "monitor", "tela", "centralizar", "esquerda", "direita"][..],
-                Page::Appearance => &["tamanho", "opacidade", "transparência", "blur", "vidro", "animação", "velocidade"][..],
+                Page::Appearance => &[
+                    "tamanho", "opacidade", "transparência", "blur", "vidro", "animação", "velocidade", "tema", "temas",
+                    "cores", "claro", "escuro", "dracula", "monokai", "sublime", "nord", "solarized", "gruvbox",
+                    "catppuccin", "importar tema", "exportar tema",
+                ][..],
                 _ => &["plugins", "extensões", "instalar", "remover", "desinstalar"][..],
             };
             (page_key(*p), p.title().to_string(), keywords.iter().map(|k| k.to_string()).collect())
         })
+        .chain(std::iter::once((
+            "tema".to_string(),
+            "Personalizar tema".to_string(),
+            ["tema", "cores", "cor do texto", "fundo", "fonte", "borda", "contorno", "gradiente", "cantos", "orelhas", "destaque"]
+                .iter()
+                .map(|k| k.to_string())
+                .collect(),
+        )))
         .collect()
 }
 
@@ -988,6 +1079,94 @@ fn pick_path(owner: HWND, folder: bool, filter: Option<&str>) -> Option<String> 
     }
 }
 
+/// Salvar como… do Windows (modal). `filter`: "Nome|*.ext".
+fn save_path(owner: HWND, file_name: &str, filter: &str) -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{FileSaveDialog, IFileSaveDialog, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, SIGDN_FILESYSPATH};
+    unsafe {
+        let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog.SetOptions(options | FOS_FORCEFILESYSTEM | FOS_OVERWRITEPROMPT).ok()?;
+        let (name, spec) = filter.split_once('|').unwrap_or(("Arquivos", filter));
+        let (name, spec) = (HSTRING::from(name), HSTRING::from(spec));
+        let specs = [COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: PCWSTR(spec.as_ptr()) }];
+        let _ = dialog.SetFileTypes(&specs);
+        let _ = dialog.SetDefaultExtension(w!("json"));
+        let _ = dialog.SetFileName(&HSTRING::from(file_name));
+        dialog.Show(Some(owner)).ok()?;
+        let item = dialog.GetResult().ok()?;
+        let path = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = path.to_string().ok();
+        CoTaskMemFree(Some(path.0 as *const _));
+        text
+    }
+}
+
+thread_local! {
+    /// Cores personalizadas do seletor de cores (valem enquanto a ilha roda).
+    static CUSTOM_COLORS: RefCell<[windows::Win32::Foundation::COLORREF; 16]> = RefCell::new([Default::default(); 16]);
+}
+
+/// Seletor de cores do Windows (modal). Mantém o alfa de `current`.
+fn choose_color(owner: HWND, current: Rgba) -> Option<Rgba> {
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+    CUSTOM_COLORS.with(|custom| {
+        let mut custom = custom.borrow_mut();
+        let mut cc = CHOOSECOLORW {
+            lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+            hwndOwner: owner,
+            rgbResult: COLORREF(current.r as u32 | (current.g as u32) << 8 | (current.b as u32) << 16),
+            lpCustColors: custom.as_mut_ptr(),
+            Flags: CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR,
+            ..Default::default()
+        };
+        if !unsafe { ChooseColorW(&mut cc) }.as_bool() {
+            return None;
+        }
+        let v = cc.rgbResult.0;
+        Some(Rgba::new((v & 0xFF) as u8, (v >> 8 & 0xFF) as u8, (v >> 16 & 0xFF) as u8, current.a))
+    })
+}
+
+/// O tema em uso (id do config e o tema; o Escuro se o id não existir mais).
+fn active_theme() -> (String, Theme) {
+    let id = window::config().map(|c| c.theme).unwrap_or_else(|| theme::DEFAULT_ID.to_string());
+    match theme::load(&id) {
+        Some(t) => (id, t),
+        // Arquivo apagado por fora: é o Escuro (e não um tema do usuário para excluir/regravar).
+        None => (theme::DEFAULT_ID.to_string(), Theme::default()),
+    }
+}
+
+/// Opções do menu de fontes: padrão, sugestões instaladas e as demais por letra.
+fn font_options(families: &[String]) -> Vec<SettingOption> {
+    const SUGGESTED: [&str; 12] = [
+        "Segoe UI", "Cascadia Code", "Cascadia Mono", "JetBrains Mono", "Fira Code", "Inter", "Roboto",
+        "Aptos", "Bahnschrift", "Consolas", "Calibri", "Verdana",
+    ];
+    let option = |value: &str, label: &str, group: Option<String>| SettingOption { group, ..SettingOption::new(value, label) };
+    let mut out = vec![option("", "Padrão (Segoe UI Variable)", None)];
+    for s in SUGGESTED {
+        if families.iter().any(|f| f.eq_ignore_ascii_case(s)) {
+            out.push(option(s, s, None));
+        }
+    }
+    for f in families {
+        // Fontes de símbolos/ícones não servem para texto.
+        let lower = f.to_lowercase();
+        if lower.contains("icons") || lower.contains("mdl2") || lower.contains("symbol") || lower.contains("wingdings") || lower.contains("webdings") {
+            continue;
+        }
+        let letter = f.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_default();
+        let group = if letter.chars().all(|c| c.is_alphabetic()) { letter } else { "#".into() };
+        out.push(option(f, f, Some(group)));
+    }
+    out
+}
+
 // --- Janela ---------------------------------------------------------------------------------
 
 fn accent_color() -> D2D1_COLOR_F {
@@ -1150,6 +1329,7 @@ fn create(page: Page) -> Result<()> {
                 editing: None,
                 pick: None,
                 notice: None,
+                themes: theme::list(),
             })
         });
         SETTINGS_HWND.with(|c| c.set(Some(hwnd)));
@@ -1241,6 +1421,23 @@ impl Painter<'_> {
         }
     }
 
+    /// Retângulo arredondado com gradiente linear de `a` para `b`.
+    fn fill_gradient(&self, r: D2D_RECT_F, radius: f32, a: D2D1_COLOR_F, b: D2D1_COLOR_F, horizontal: bool) {
+        use windows::Win32::Graphics::Direct2D::{
+            Common::D2D1_GRADIENT_STOP, ID2D1RenderTarget, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
+        };
+        let rt: &ID2D1RenderTarget = self.dc;
+        let stops = [D2D1_GRADIENT_STOP { position: 0.0, color: a }, D2D1_GRADIENT_STOP { position: 1.0, color: b }];
+        unsafe {
+            let Ok(collection) = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else { return };
+            let end = if horizontal { Vector2 { X: r.right, Y: r.top } } else { Vector2 { X: r.left, Y: r.bottom } };
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: r.left, Y: r.top }, endPoint: end };
+            let Ok(brush) = rt.CreateLinearGradientBrush(&props, None, &collection) else { return };
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
+        }
+    }
+
     fn circle(&self, cx: f32, cy: f32, radius: f32, color: D2D1_COLOR_F) {
         unsafe {
             self.brush.SetColor(&color);
@@ -1322,6 +1519,9 @@ impl Settings {
         self.notice = None;
         self.scroll = 0.0;
         self.anims.retain(|(k, _)| *k != KEY_SCROLL);
+        if matches!(page, Page::Appearance | Page::ThemeEditor) {
+            self.themes = theme::list();
+        }
         window::set_preview(page.previews());
         self.redraw();
     }
@@ -1504,6 +1704,14 @@ impl Settings {
                 let hint = format!("{} › {}", info.name, def.map(|d| d.title.as_str()).unwrap_or(""));
                 (title, Some(hint), true)
             }
+            Page::ThemeEditor => {
+                let (id, t) = active_theme();
+                let hint = match theme::user_slug(&id) {
+                    Some(slug) => format!("“{}” · salvo em themes\\{slug}.json. Cada mudança vale na hora.", t.name),
+                    None => format!("“{}” é um tema pronto: a primeira mudança cria a sua cópia.", t.name),
+                };
+                (Page::ThemeEditor.title().to_string(), Some(hint), true)
+            }
             page => (page.title().to_string(), page.hint().map(String::from), false),
         }
     }
@@ -1544,6 +1752,10 @@ impl Settings {
     /// Altura da linha: a padrão, ou mais se a descrição quebrar em várias linhas (até 3),
     /// mantendo a mesma folga embaixo que em cima.
     fn row_height(&self, row: &Row) -> f32 {
+        if matches!(row.control, Control::ThemeGrid) {
+            let rows = self.themes.len().div_ceil(GRID_COLS) as f32;
+            return (self.grid_top(row) + rows * (CARD_H + CARD_GAP) - CARD_GAP + ROW_PAD - 4.0).ceil();
+        }
         if row.desc.is_empty() {
             return ROW_H;
         }
@@ -1643,6 +1855,11 @@ impl Settings {
                 self.paint_text_field(p, row.field, value, placeholder, *browse, x1, cy, enabled)
             }
             Control::Hotkey(kind) => self.paint_hotkey(p, *kind, x1, cy, dt),
+            Control::ThemeGrid => {
+                let top = y + self.grid_top(row);
+                self.paint_theme_grid(p, top);
+            }
+            Control::Color(hex) => self.paint_color(p, row.field, hex, x1, cy, enabled),
             Control::None => {}
         }
     }
@@ -1697,6 +1914,13 @@ impl Settings {
         }
         let width = if browse { 300.0 } else { 340.0 };
         let r = rect(right - width, cy - CONTROL_H / 2.0, width, CONTROL_H);
+        self.paint_text_box(p, field, value, placeholder, r, enabled);
+    }
+
+    /// Caixa de texto em `r` (com cursor e seleção quando em edição).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_text_box(&mut self, p: &Painter, field: Field, value: &str, placeholder: &str, r: D2D_RECT_F, enabled: bool) {
+        let (width, cy) = (r.right - r.left, (r.top + r.bottom) / 2.0);
         let editing = self.editing.as_ref().filter(|(f, _)| *f == field).map(|(_, e)| e.clone());
         p.fill(r, 6.0, white(if editing.is_some() { 0.035 } else if self.hovered(Hit::Text(field)) { 0.08 } else { 0.06 }));
         p.stroke(r, 6.0, white(0.09), 1.0);
@@ -1746,6 +1970,8 @@ impl Settings {
             }
             Control::Chips(chips) => chips.iter().map(|(l, _)| (measure(l) + 32.0).ceil()).sum(),
             Control::Text { browse, .. } => if *browse { 300.0 + 108.0 } else { 340.0 },
+            Control::ThemeGrid => 0.0,
+            Control::Color(_) => COLOR_FIELD_W + 8.0 + SWATCH_W,
             Control::Hotkey(kind) => {
                 // Teclas + "Remover" + "Alterar", como `paint_hotkey` desenha.
                 let current = hotkey_of(*kind);
@@ -2115,17 +2341,308 @@ impl Settings {
                 row(Field::Center, "Centralizar", "Volta a ilha para o meio da tela.", Control::Button("\u{E8E3} Centralizar".into())),
             ],
             Page::Appearance => vec![
+                row(Field::ThemeGrid, "Tema", "Clique para usar. Os prontos não mudam: personalizar um cria a sua cópia.", Control::ThemeGrid),
+                row(Field::ThemeCustomize, "Personalizar o tema", "Cores, fonte, cantos, borda e gradiente do tema em uso.", Control::Button("\u{E70F} Personalizar…".into())),
+                row(Field::ThemeFile, "Arquivo de tema", "Exporte o tema em uso para um .json ou importe um.", Control::Buttons(vec![("\u{EDE1} Exportar…".into(), Field::ThemeExport), ("\u{E8B5} Importar…".into(), Field::ThemeImport)])),
+                row(Field::ThemeClipboard, "Copiar e colar", "O tema como texto, para mandar a alguém ou colar um recebido.", Control::Buttons(vec![("\u{E77F} Colar".into(), Field::ThemePaste), ("\u{E8C8} Copiar".into(), Field::ThemeCopy)])),
                 row(Field::Size, "Tamanho", "Escala da ilha, além da escala do Windows.", slider(Field::Size, c.size * 100.0, SIZE_RANGE.0 * 100.0, SIZE_RANGE.1 * 100.0, 5.0)),
                 row(Field::CompactMaxWidth, "Largura máxima (compacta)", "Passando disso, o meio encolhe e os itens de menor prioridade saem.", slider(Field::CompactMaxWidth, c.compact_max_width as f32, COMPACT_MAX_RANGE.0 as f32, COMPACT_MAX_RANGE.1 as f32, 10.0)),
                 row(Field::ExpandedWidth, "Largura (expandida)", "Largura da ilha aberta. O Tamanho continua escalando tudo.", slider(Field::ExpandedWidth, c.expanded_width as f32, EXPANDED_WIDTH_RANGE.0 as f32, EXPANDED_WIDTH_RANGE.1 as f32, 10.0)),
-                row(Field::Opacity, "Opacidade", "Quanto o preto da ilha cobre o que está atrás.", slider(Field::Opacity, c.opacity * 100.0, OPACITY_RANGE.0 * 100.0, OPACITY_RANGE.1 * 100.0, 1.0)),
+                row(Field::Opacity, "Opacidade", "Quanto o fundo da ilha cobre o que está atrás.", slider(Field::Opacity, c.opacity * 100.0, OPACITY_RANGE.0 * 100.0, OPACITY_RANGE.1 * 100.0, 1.0)),
                 row(Field::Blur, "Desfocar o fundo", "Blur do que está atrás. Combine com uma opacidade menor.", Control::Toggle(c.blur)),
                 row(Field::Animation, "Animações", "Velocidade das transições da ilha.", segments(AnimationSpeed::ALL.iter().map(|a| a.label()).collect(), c.animation.index())),
             ],
             Page::Plugins => self.plugins_rows(),
             Page::Plugin(pi) => self.plugin_rows(pi),
             Page::PluginItem(pi, si, ii) => self.item_rows(pi, si, ii),
+            Page::ThemeEditor => self.theme_rows(),
         }
+    }
+
+    // --- Tema -------------------------------------------------------------------------------
+
+    /// Linhas do editor do tema em uso.
+    fn theme_rows(&self) -> Vec<Row> {
+        let (id, t) = active_theme();
+        let user = theme::user_slug(&id).is_some();
+        let row = |field, title: &str, desc: &str, control| Row {
+            field,
+            title: title.to_string(),
+            desc: desc.to_string(),
+            warn: false,
+            control,
+            enabled: true,
+        };
+        let slider = |field: Field, value: f32, range: (f32, f32), step: f32| {
+            Control::Slider(SliderSpec { value, min: range.0, max: range.1, step }, slider_label(field, value))
+        };
+        let mut manage = vec![("\u{E8C8} Duplicar".to_string(), Field::ThemeDuplicate)];
+        if user {
+            manage.insert(0, ("\u{E74D} Excluir".to_string(), Field::ThemeDelete));
+        }
+        let font = if t.font.is_empty() { "Padrão (Segoe UI Variable)".to_string() } else { t.font.clone() };
+        let gradient = Gradient::ALL.iter().position(|g| *g == t.gradient).unwrap_or(0);
+        let mut rows = vec![
+            row(Field::ThemeName, "Nome", "Como o tema aparece na galeria.", Control::Text { value: t.name.clone(), placeholder: "Nome do tema".into(), browse: false }),
+            row(
+                Field::ThemeManage,
+                "Cópias",
+                if user { "Duplique para experimentar sem perder este. Excluir volta a ilha ao Escuro." } else { "Temas prontos não mudam: duplique ou edite qualquer opção para ter o seu." },
+                Control::Buttons(manage),
+            ),
+            row(Field::ThemeFont, "Fonte", "Do texto da ilha, da paleta e das dicas. Os ícones não mudam.", Control::Dropdown(font, true)),
+            row(Field::ThemeGradient, "Fundo", "Cor sólida ou gradiente entre o Fundo e o Fundo final.", Control::Segments(Gradient::ALL.iter().map(|g| g.label().to_string()).collect(), gradient)),
+        ];
+        for (i, (key, label, desc)) in theme::COLOR_FIELDS.iter().enumerate() {
+            match *key {
+                "accent" => rows.push(row(
+                    Field::ThemeSystemAccent,
+                    "Usar a cor de destaque do Windows",
+                    "O destaque acompanha a cor escolhida em Personalização do Windows.",
+                    Control::Toggle(t.system_accent),
+                )),
+                "border" => rows.push(row(
+                    Field::ThemeBorder,
+                    "Espessura da borda",
+                    "Contorno fino em volta da ilha e da paleta (bom em fundo escuro sobre fundo escuro).",
+                    slider(Field::ThemeBorder, t.border_width, theme::BORDER_RANGE, 0.5),
+                )),
+                _ => {}
+            }
+            let enabled = match *key {
+                "background_end" => t.gradient != Gradient::Solid,
+                "accent" => !t.system_accent,
+                "border" => t.border_width > 0.0,
+                _ => true,
+            };
+            let hex = if *key == "accent" && t.system_accent { t.accent().opaque().hex() } else { t.colors.get(i).hex() };
+            rows.push(Row { enabled, ..row(Field::ThemeColor(i as u16), label, desc, Control::Color(hex)) });
+        }
+        rows.extend([
+            row(Field::ThemeCompactRadius, "Cantos da ilha compacta", "Arredondamento embaixo da ilha fechada.", slider(Field::ThemeCompactRadius, t.compact_radius, theme::COMPACT_RADIUS_RANGE, 1.0)),
+            row(Field::ThemeExpandedRadius, "Cantos da ilha expandida", "Arredondamento da ilha aberta e da paleta.", slider(Field::ThemeExpandedRadius, t.expanded_radius, theme::EXPANDED_RADIUS_RANGE, 1.0)),
+            row(Field::ThemeEars, "Orelhas", "Curvas côncavas que ligam o topo da tela às laterais da ilha.", Control::Toggle(t.ears)),
+            row(Field::ThemeAdapt, "Adaptar as cores dos plugins", "Branco, cinza e as cores de sistema que os plugins mandam viram as do tema. Logos não mudam.", Control::Toggle(t.adapt_plugin_colors)),
+        ]);
+        rows
+    }
+
+    /// Altura do cabeçalho (título e descrição) da linha da galeria.
+    fn grid_top(&self, row: &Row) -> f32 {
+        let desc_h = self.graphics.measure_height(&self.fonts.row_desc, &row.desc, self.row_text_width(row)).min(DESC_MAX_H);
+        (ROW_DESC_Y + desc_h + 12.0).ceil()
+    }
+
+    /// Cartões da galeria: miniatura da ilha nas cores do tema + nome.
+    fn paint_theme_grid(&mut self, p: &Painter, top: f32) {
+        let current = window::config().map(|c| c.theme).unwrap_or_default();
+        let x0 = CONTENT_X + ROW_PAD;
+        let card_w = (CONTENT_W - ROW_PAD * 2.0 - CARD_GAP * (GRID_COLS - 1) as f32) / GRID_COLS as f32;
+        let themes = std::mem::take(&mut self.themes);
+        for (i, entry) in themes.iter().enumerate() {
+            let (col, line) = ((i % GRID_COLS) as f32, (i / GRID_COLS) as f32);
+            let card = rect(x0 + col * (card_w + CARD_GAP), top + line * (CARD_H + CARD_GAP), card_w, CARD_H);
+            let hit = Hit::Button(Field::ThemeCard(i as u16));
+            let selected = entry.id == current;
+            p.fill(card, 8.0, white(if self.hovered(hit) { 0.085 } else { 0.045 }));
+            if selected {
+                p.stroke(card, 8.0, self.accent, 2.0);
+            } else {
+                p.stroke(card, 8.0, white(0.07), 1.0);
+            }
+            // "Tela" escura com a ilha expandida pendurada no topo.
+            let screen = rect(card.left + 8.0, card.top + 8.0, card_w - 16.0, 58.0);
+            p.fill(screen, 5.0, rgba(0x20, 0x22, 0x28, 1.0));
+            let t = &entry.theme;
+            let d2 = |c: Rgba| rgba(c.r, c.g, c.b, c.alpha());
+            unsafe { p.dc.PushAxisAlignedClip(&screen, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+            let iw = (card_w - 44.0).min(112.0);
+            let radius = (t.expanded_radius * 0.42).max(4.0);
+            let island = rect(screen.left + (card_w - 16.0 - iw) / 2.0, screen.top - radius, iw, 48.0 + radius);
+            if t.border_width > 0.0 {
+                let b = t.border_width.max(1.0) * 0.8;
+                p.fill(rect(island.left - b, island.top, iw + 2.0 * b, island.bottom - island.top + b), radius + b, d2(t.colors.border));
+            }
+            match t.gradient {
+                Gradient::Solid => p.fill(island, radius, d2(t.colors.background)),
+                g => p.fill_gradient(island, radius, d2(t.colors.background), d2(t.colors.background_end), g == Gradient::Horizontal),
+            }
+            // Conteúdo: anel de destaque, título, legenda e as cores de sistema.
+            let (lx, ly) = (island.left + 12.0, screen.top + 10.0);
+            p.circle(lx + 6.0, ly + 6.0, 6.0, d2(Rgba::mix(t.colors.background.opaque(), t.colors.track.opaque(), t.colors.track.alpha())));
+            p.circle(lx + 6.0, ly + 6.0, 3.5, d2(t.accent()));
+            p.fill(rect(lx + 18.0, ly + 1.0, (iw - 44.0).max(20.0), 4.5), 2.0, d2(t.colors.text));
+            p.fill(rect(lx + 18.0, ly + 8.5, ((iw - 44.0) * 0.6).max(12.0), 3.5), 1.75, d2(t.colors.text_secondary));
+            let dots = [t.colors.green, t.colors.yellow, t.colors.orange, t.colors.red, t.colors.blue, t.colors.purple];
+            for (k, c) in dots.iter().enumerate() {
+                p.circle(lx + 4.0 + k as f32 * 11.0, ly + 25.0, 3.6, d2(*c));
+            }
+            unsafe { p.dc.PopAxisAlignedClip() };
+            // Nome (e um selo nos temas do usuário).
+            let name_r = rect(card.left + 10.0, card.bottom - 26.0, card_w - 20.0 - if entry.builtin { 0.0 } else { 16.0 }, 20.0);
+            p.text(&self.fonts.field, &t.name, name_r, white(if selected { 1.0 } else { 0.86 }));
+            if !entry.builtin {
+                p.text(&self.fonts.small_icon, "\u{E77B}", rect(card.right - 24.0, card.bottom - 26.0, 16.0, 20.0), white(0.55));
+            }
+            self.hits.push((card, hit));
+        }
+        self.themes = themes;
+    }
+
+    /// Amostra de cor (abre o seletor) + campo hexadecimal.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_color(&mut self, p: &Painter, field: Field, hex: &str, x1: f32, cy: f32, enabled: bool) {
+        let field_r = rect(x1 - COLOR_FIELD_W, cy - CONTROL_H / 2.0, COLOR_FIELD_W, CONTROL_H);
+        self.paint_text_box(p, field, hex, "#RRGGBB", field_r, enabled);
+        let swatch = rect(field_r.left - 8.0 - SWATCH_W, cy - 14.0, SWATCH_W, 28.0);
+        let dim = if enabled { 1.0 } else { 0.38 };
+        // Xadrez atrás (mostra a transparência); os cantos ficam de fora do arredondado.
+        let color = Rgba::parse(hex);
+        if color.is_none_or(|c| c.a < 255) {
+            p.fill(swatch, 6.0, rgba(0xF2, 0xF2, 0xF2, dim));
+        }
+        let half = (SWATCH_W / 4.0, 7.0);
+        for gx in 0..4 {
+            for gy in 0..4 {
+                let corner = (gx == 0 || gx == 3) && (gy == 0 || gy == 3);
+                if (gx + gy) % 2 == 1 && !corner && color.is_none_or(|c| c.a < 255) {
+                    let cell = rect(swatch.left + gx as f32 * half.0, swatch.top + gy as f32 * half.1, half.0, half.1);
+                    p.fill(cell, 0.0, rgba(0xC8, 0xC8, 0xC8, dim));
+                }
+            }
+        }
+        if let Some(c) = color {
+            p.fill(swatch, 6.0, rgba(c.r, c.g, c.b, c.alpha() * dim));
+        }
+        let hit = Hit::Swatch(field);
+        p.stroke(swatch, 6.0, white(if enabled && self.hovered(hit) { 0.55 } else { 0.22 }), 1.0);
+        if enabled {
+            self.hits.push((swatch, hit));
+        }
+    }
+
+    /// Muda o tema em uso. Num tema pronto, a primeira mudança cria a cópia do usuário (e a
+    /// seleciona); num do usuário, a mudança vale na hora e o arquivo é gravado logo depois.
+    fn edit_theme(&mut self, f: impl FnOnce(&mut Theme)) {
+        let (id, before) = active_theme();
+        let mut t = before.clone();
+        f(&mut t);
+        t.clamp();
+        if t == before {
+            return;
+        }
+        match theme::user_slug(&id) {
+            Some(slug) => {
+                theme::stage(slug, t);
+                window::theme_edited();
+            }
+            None => {
+                if t.name == before.name {
+                    t.name = format!("{} (personalizado)", before.name);
+                }
+                match theme::create(t) {
+                    Ok(new_id) => {
+                        window::update_config(|c| c.theme = new_id);
+                        self.themes = theme::list();
+                        self.notice = Some(("Criada a sua cópia do tema pronto; as próximas mudanças vão nela.".into(), false));
+                    }
+                    Err(e) => self.notice = Some((format!("Não foi possível criar o tema: {e}"), true)),
+                }
+            }
+        }
+    }
+
+    /// Texto digitado num campo do tema (nome ou cor).
+    fn theme_text(&mut self, field: Field, text: String) {
+        match field {
+            Field::ThemeName if !text.is_empty() => self.edit_theme(|t| t.name = text),
+            Field::ThemeColor(i) => match Rgba::parse(&text) {
+                Some(color) => self.edit_theme(|t| *t.colors.get_mut(i as usize) = color),
+                None => self.notice = Some(("Cor inválida: use #RGB, #RRGGBB ou #RRGGBBAA.".into(), true)),
+            },
+            _ => {}
+        }
+    }
+
+    /// Usa um tema (id da galeria, importado ou duplicado).
+    fn use_theme(&mut self, id: String) {
+        window::update_config(|c| c.theme = id);
+        self.themes = theme::list();
+    }
+
+    fn import_theme_file(&mut self, path: &str) {
+        let text = match std::fs::metadata(path) {
+            Ok(m) if m.len() > 1 << 20 => Err("o arquivo é grande demais para um tema".to_string()),
+            _ => std::fs::read_to_string(path).map_err(|e| e.to_string()),
+        };
+        self.import_theme_text(text);
+    }
+
+    fn import_theme_text(&mut self, text: std::result::Result<String, String>) {
+        match text.and_then(|t| theme::import(&t)) {
+            Ok((id, name)) => {
+                self.use_theme(id);
+                self.notice = Some((format!("Tema “{name}” importado e em uso."), false));
+            }
+            Err(e) => self.notice = Some((format!("Não foi possível importar: {e}"), true)),
+        }
+    }
+
+    /// Botões do tema. `true` = tratado.
+    fn theme_button(&mut self, field: Field) -> bool {
+        match field {
+            Field::ThemeCard(i) => {
+                if let Some(id) = self.themes.get(i as usize).map(|e| e.id.clone()) {
+                    self.use_theme(id);
+                }
+            }
+            Field::ThemeCustomize => self.go_to(Page::ThemeEditor),
+            Field::ThemeImport => self.request_pick(Pick::ThemeImport),
+            Field::ThemeExport => self.request_pick(Pick::ThemeExport),
+            Field::ThemeCopy => {
+                let t = active_theme().1;
+                self.notice = if textedit::set_clipboard(self.hwnd, &t.to_json()) {
+                    Some((format!("Tema “{}” copiado como texto.", t.name), false))
+                } else {
+                    Some(("Não foi possível usar a área de transferência agora.".into(), true))
+                };
+            }
+            Field::ThemePaste => {
+                let text = textedit::get_clipboard(self.hwnd).ok_or_else(|| "a área de transferência não tem texto".to_string());
+                self.import_theme_text(text);
+            }
+            Field::ThemeDuplicate => {
+                let mut t = active_theme().1;
+                t.name = format!("{} (cópia)", t.name);
+                match theme::create(t) {
+                    Ok(id) => {
+                        self.use_theme(id);
+                        self.notice = Some(("Cópia criada e em uso.".into(), false));
+                    }
+                    Err(e) => self.notice = Some((format!("Não foi possível duplicar: {e}"), true)),
+                }
+            }
+            Field::ThemeDelete => {
+                if self.confirm_remove != Some(field) {
+                    self.confirm_remove = Some(field);
+                    return true;
+                }
+                self.confirm_remove = None;
+                let (id, t) = active_theme();
+                let Some(slug) = theme::user_slug(&id).map(String::from) else { return true };
+                window::update_config(|c| c.theme = theme::DEFAULT_ID.to_string());
+                match theme::delete(&slug) {
+                    Ok(()) => {
+                        self.go_to(Page::Appearance);
+                        self.notice = Some((format!("Tema “{}” excluído; a ilha voltou ao Escuro.", t.name), false));
+                    }
+                    Err(e) => self.notice = Some((format!("Não foi possível excluir: {e}"), true)),
+                }
+                self.themes = theme::list();
+            }
+            _ => return false,
+        }
+        true
     }
 
     // --- Plugins ----------------------------------------------------------------------------
@@ -2403,13 +2920,14 @@ impl Settings {
         if !matches!(hit, Hit::Text(_)) {
             self.commit_edit();
         }
-        if !matches!(hit, Hit::Button(Field::PluginRemove(_) | Field::ItemRemove(..))) {
+        if !matches!(hit, Hit::Button(Field::PluginRemove(_) | Field::ItemRemove(..) | Field::ThemeDelete)) {
             self.confirm_remove = None;
         }
         match hit {
             Hit::Nav(page) => self.go_to(page),
             Hit::Back => match self.page {
                 Page::PluginItem(pi, ..) => self.go_to(Page::Plugin(pi)),
+                Page::ThemeEditor => self.go_to(Page::Appearance),
                 _ => self.go_to(Page::Plugins),
             },
             Hit::Toggle(Field::PluginToggle(i)) => {
@@ -2421,6 +2939,10 @@ impl Settings {
             | Hit::Segment(field @ (Field::Setting(_) | Field::ItemField(_)), _)
             | Hit::Cycle(field @ (Field::Setting(_) | Field::ItemField(_)), _)
             | Hit::Chip(field, _) => self.plugin_control(field, hit),
+            Hit::Dropdown(Field::ThemeFont) => self.request_pick(Pick::ThemeFont),
+            Hit::Swatch(Field::ThemeColor(i)) => self.request_pick(Pick::ThemeColor(i)),
+            Hit::Swatch(_) => {}
+            Hit::Button(field) if self.theme_button(field) => {}
             Hit::Dropdown(field) => {
                 let found = self.field_def(field).map(|(def, value)| (scoped(&def, &self.field_siblings(field)), value));
                 if let Some((SettingDef { kind: SettingKind::Select { options, .. }, .. }, value)) = found {
@@ -2645,7 +3167,7 @@ impl Settings {
             return;
         }
         self.commit_edit();
-        let value = self.field_def(field).and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_default();
+        let value = self.text_value(field);
         let mut edit = TextEdit::new(&value);
         edit.select_all();
         self.editing = Some((field, edit));
@@ -2654,10 +3176,23 @@ impl Settings {
     /// Grava o texto em edição (se mudou).
     fn commit_edit(&mut self) {
         let Some((field, edit)) = self.editing.take() else { return };
-        let old = self.field_def(field).and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_default();
+        let old = self.text_value(field);
         let new = edit.text.trim().to_string();
         if new != old {
-            self.write_field(field, json!(new));
+            if field.is_theme_text() {
+                self.theme_text(field, new);
+            } else {
+                self.write_field(field, json!(new));
+            }
+        }
+    }
+
+    /// Texto atual de um campo (do plugin ou do tema).
+    fn text_value(&self, field: Field) -> String {
+        match field {
+            Field::ThemeName => active_theme().1.name,
+            Field::ThemeColor(i) => active_theme().1.colors.get(i as usize).hex(),
+            _ => self.field_def(field).and_then(|(_, v)| v.as_str().map(String::from)).unwrap_or_default(),
         }
     }
 
@@ -2692,6 +3227,15 @@ impl Settings {
                 self.notice = Some(("Feito. Veja o resultado na lista.".into(), false));
             }
             Pick::Select { field, .. } => self.write_field(field, json!(path)),
+            Pick::ThemeImport => self.import_theme_file(&path),
+            Pick::ThemeExport => {
+                let t = active_theme().1;
+                match theme::export(&t, std::path::Path::new(&path)) {
+                    Ok(()) => self.notice = Some((format!("Tema “{}” exportado para {path}.", t.name), false)),
+                    Err(e) => self.notice = Some((format!("Não foi possível exportar: {e}"), true)),
+                }
+            }
+            Pick::ThemeColor(_) | Pick::ThemeFont => {}
             Pick::ListAdd { plugin, setting, key, .. } => {
                 let Some(info) = plugin_infos().into_iter().nth(plugin as usize) else { return };
                 let Some(SettingKind::List { fields, .. }) = info.defs.get(setting as usize).map(|d| d.kind.clone()) else {
@@ -2759,6 +3303,9 @@ impl Settings {
             Field::ExpandOnHover => window::update_config(|c| c.expand_on_hover = !c.expand_on_hover),
             Field::AlwaysVisible => window::update_config(|c| c.always_visible = !c.always_visible),
             Field::VisibleWhilePlaying => window::update_config(|c| c.visible_while_playing = !c.visible_while_playing),
+            Field::ThemeSystemAccent => self.edit_theme(|t| t.system_accent = !t.system_accent),
+            Field::ThemeEars => self.edit_theme(|t| t.ears = !t.ears),
+            Field::ThemeAdapt => self.edit_theme(|t| t.adapt_plugin_colors = !t.adapt_plugin_colors),
             Field::Blur => window::update_config(|c| {
                 c.blur = !c.blur;
                 // Com o preto opaco o blur não apareceria.
@@ -2792,6 +3339,10 @@ impl Settings {
                 let speed = AnimationSpeed::ALL[index.min(AnimationSpeed::ALL.len() - 1)];
                 window::update_config(|c| c.animation = speed);
             }
+            Field::ThemeGradient => {
+                let gradient = Gradient::ALL[index.min(Gradient::ALL.len() - 1)];
+                self.edit_theme(|t| t.gradient = gradient);
+            }
             _ => {}
         }
     }
@@ -2809,6 +3360,9 @@ impl Settings {
             Field::CompactMaxWidth => window::update_config(|c| c.compact_max_width = value.round() as u32),
             Field::ExpandedWidth => window::update_config(|c| c.expanded_width = value.round() as u32),
             Field::Opacity => window::update_config(|c| c.opacity = value / 100.0),
+            Field::ThemeCompactRadius => self.edit_theme(|t| t.compact_radius = value),
+            Field::ThemeExpandedRadius => self.edit_theme(|t| t.expanded_radius = value),
+            Field::ThemeBorder => self.edit_theme(|t| t.border_width = value),
             Field::Setting(_) | Field::ItemField(_) => self.write_field(field, json!(value)),
             _ => {}
         }
@@ -2963,6 +3517,9 @@ fn slider_label(field: Field, value: f32) -> String {
         Field::AutoClose if value < 0.5 => "Nunca".to_string(),
         Field::AutoClose => format!("{} s", value.round()),
         Field::Position => format!("{value:.1}%").replace('.', ","),
+        Field::ThemeCompactRadius | Field::ThemeExpandedRadius => format!("{} px", value.round()),
+        Field::ThemeBorder if value < 0.05 => "Sem borda".to_string(),
+        Field::ThemeBorder => format!("{value:.1} px").replace('.', ","),
         _ => format!("{}%", value.round()),
     }
 }
@@ -3154,6 +3711,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETTINGS_PICK => {
             // O diálogo é modal: roda fora do empréstimo do estado.
             let pick = with_settings(|s| s.pick.take()).flatten();
+            match pick {
+                Some(Pick::ThemeColor(i)) => {
+                    let current = active_theme().1.colors.get(i as usize);
+                    if let Some(color) = choose_color(hwnd, current) {
+                        with_settings(|s| {
+                            s.edit_theme(|t| *t.colors.get_mut(i as usize) = color);
+                            s.redraw();
+                        });
+                    }
+                    return LRESULT(0);
+                }
+                Some(Pick::ThemeFont) => {
+                    let families = with_settings(|s| s.graphics.font_families()).unwrap_or_default();
+                    let current = active_theme().1.font;
+                    if let Some(font) = pick_option(hwnd, &font_options(&families), &current) {
+                        with_settings(|s| {
+                            s.edit_theme(|t| t.font = font);
+                            s.redraw();
+                        });
+                    }
+                    return LRESULT(0);
+                }
+                Some(Pick::ThemeExport) => {
+                    let name = format!("{}.json", theme::slugify(&active_theme().1.name));
+                    if let Some(path) = save_path(hwnd, &name, "Tema da ilha (.json)|*.json") {
+                        with_settings(|s| s.picked(Pick::ThemeExport, path));
+                    }
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
             if let Some(Pick::Select { field, options, current }) = pick {
                 if let Some(value) = pick_option(hwnd, &options, &current) {
                     with_settings(|s| s.write_field(field, json!(value)));
@@ -3166,7 +3754,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Pick::Path { folder, filter, .. } => (*folder, filter.clone()),
                     Pick::Action { folder, .. } => (*folder, None),
                     Pick::ListAdd { folder, filter, .. } => (*folder, filter.clone()),
-                    Pick::Select { .. } => return LRESULT(0),
+                    Pick::ThemeImport => (false, Some("Tema da ilha (.json)|*.json".to_string())),
+                    Pick::Select { .. } | Pick::ThemeExport | Pick::ThemeColor(_) | Pick::ThemeFont => return LRESULT(0),
                 };
                 if let Some(path) = pick_path(hwnd, folder, filter.as_deref()) {
                     with_settings(|s| s.picked(pick, path));
@@ -3215,7 +3804,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_SETTINGS_REFRESH => {
-            with_settings(|s| s.redraw());
+            with_settings(|s| {
+                if matches!(s.page, Page::Appearance | Page::ThemeEditor) {
+                    s.themes = theme::list();
+                }
+                s.redraw()
+            });
             LRESULT(0)
         }
 
