@@ -327,8 +327,9 @@ impl Plugin {
             compact: Some(compact.clone()),
             compact_shared: Some(compact),
             expanded: Some(ui::column(6.0, rows)),
-            // Baixa: o pontinho fica na ponta, e a seção no fim da ilha expandida.
-            priority: -10,
+            // A maior: o pontinho fica na borda da ilha compacta (como no iPhone) e é o
+            // último a sair quando falta largura.
+            priority: 100,
             wants_visible: self.cfg.keep_visible,
             primary: false,
         });

@@ -697,7 +697,9 @@ impl Scene {
         // 1. encolhe o espaço do meio (lados simétricos);
         // 2. deixa os lados assimétricos, cada um colado na sua borda;
         // 3. encolhe os textos (ex.: título da mídia) e, no limite, tira só o texto;
-        // 4. tira itens de menor prioridade (os últimos) do lado mais largo.
+        // 4. tira itens de menor prioridade do lado mais largo.
+        // A esquerda vem da maior para a menor prioridade; a direita, da menor para a maior
+        // (a maior fica na borda). Encolher e tirar começam sempre pela menor.
         let max_w = self.compact_max.max(IDLE_W);
         let mut left: Vec<Placed> = self.content.left.clone();
         let mut right: Vec<Placed> = self.content.right.clone();
@@ -709,13 +711,19 @@ impl Scene {
                 break;
             }
             let over = tight(lw, rw) - max_w;
-            let squeezed = {
-                let (first, second) = if lw >= rw { (&mut left, &mut right) } else { (&mut right, &mut left) };
-                first.iter_mut().rev().any(|p| squeeze_text(&mut p.node, over))
-                    || second.iter_mut().rev().any(|p| squeeze_text(&mut p.node, over))
+            let squeeze_left = |left: &mut Vec<Placed>| left.iter_mut().rev().any(|p| squeeze_text(&mut p.node, over));
+            let squeeze_right = |right: &mut Vec<Placed>| right.iter_mut().any(|p| squeeze_text(&mut p.node, over));
+            let squeezed = if lw >= rw {
+                squeeze_left(&mut left) || squeeze_right(&mut right)
+            } else {
+                squeeze_right(&mut right) || squeeze_left(&mut left)
             };
             if !squeezed {
-                if lw >= rw { left.pop(); } else { right.pop(); }
+                if lw >= rw {
+                    left.pop();
+                } else {
+                    right.remove(0);
+                }
             }
             (lw, rw) = (row_w(&left), row_w(&right));
         }
