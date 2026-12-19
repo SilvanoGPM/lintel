@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
-members = [".", "crates/island-sdk", "crates/island-http", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer"]
-default-members = [".", "crates/island-sdk", "crates/island-http", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer"]
+members = [".", "crates/island-sdk", "crates/island-http", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy"]
+default-members = [".", "crates/island-sdk", "crates/island-http", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy"]
 
 [workspace.dependencies]
 island-sdk = { path = "crates/island-sdk" }

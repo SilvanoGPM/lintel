@@ -1,0 +1,17 @@
+{
+  "id": "privacy",
+  "name": "Câmera e microfone",
+  "description": "Pontinho na ilha compacta enquanto algum app usa a câmera (verde) ou o microfone (laranja), como no iPhone.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-privacy.exe",
+  "icon": "E714",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "camera", "title": "Câmera", "description": "Pontinho verde enquanto um app usa a câmera.", "type": "toggle", "default": true },
+    { "key": "microphone", "title": "Microfone", "description": "Pontinho laranja enquanto um app usa o microfone (com a câmera junto, fica o verde).", "type": "toggle", "default": true },
+    { "key": "alert", "title": "Avisar quando começar", "description": "A ilha desce por um instante dizendo qual app começou a usar.", "type": "toggle", "default": true },
+    { "key": "keep_visible", "title": "Ilha visível enquanto em uso", "description": "A ilha compacta fica à vista com o pontinho (com a opção da ilha \"visível enquanto toca mídia\").", "type": "toggle", "default": false },
+    { "key": "ignore_apps", "title": "Ignorar apps", "description": "Apps que não acendem o pontinho, separados por vírgula (ex.: Discord, obs64).", "type": "text", "default": "" }
+  ]
+}

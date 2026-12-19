@@ -97,6 +97,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-privacy"
+version = "1.0.0"
+dependencies = [
+ "island-sdk",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "island-scripts"
 version = "1.0.0"
 dependencies = [
