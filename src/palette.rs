@@ -120,6 +120,8 @@ struct Item {
     input: Option<String>,
     /// Destinos do texto (valor, rótulo).
     choices: Vec<(String, String)>,
+    /// Sublista (ex.: histórico da área de transferência).
+    children: Vec<Item>,
 }
 
 /// Modo argumento: a paleta pede o texto de um comando ("Inserir TODO rápido").
@@ -131,6 +133,10 @@ struct ArgMode {
     glyph: String,
     placeholder: String,
     choices: Vec<(String, String)>,
+    /// Modo sublista: o texto filtra os itens do comando em vez de ser enviado.
+    list: bool,
+    /// Id do item que abriu o modo (para pegar a sublista atualizada).
+    source: String,
     /// Busca de antes, para o Esc voltar a ela.
     query: String,
 }
@@ -183,6 +189,7 @@ impl Item {
             pinned: false,
             input: None,
             choices: Vec::new(),
+            children: Vec::new(),
         }
     }
     fn sub(mut self, s: impl Into<String>) -> Self {
@@ -954,7 +961,7 @@ fn plugin_items() -> Vec<Item> {
                 cmd.title,
                 &name,
                 if cmd.icon.is_empty() { "EA86" } else { &cmd.icon },
-                Act::Plugin { plugin, command: cmd.id },
+                Act::Plugin { plugin: plugin.clone(), command: cmd.id },
             );
             item.subtitle = cmd.subtitle;
             item.keywords = cmd.keywords;
@@ -962,6 +969,25 @@ fn plugin_items() -> Vec<Item> {
             item.pinned = cmd.pinned;
             item.input = cmd.input;
             item.choices = cmd.choices.into_iter().map(|c| (c.value, c.label)).collect();
+            item.children = cmd
+                .children
+                .into_iter()
+                .map(|child| {
+                    let mut c = Item::new(
+                        format!("plugin:{plugin}:{}", child.id),
+                        child.title,
+                        &name,
+                        if child.icon.is_empty() { "EA86" } else { &child.icon },
+                        Act::Plugin { plugin: plugin.clone(), command: child.id },
+                    );
+                    c.subtitle = child.subtitle;
+                    c.keywords = child.keywords;
+                    c.confirm = child.confirm;
+                    // Itens de sublista mudam sempre: não entram no histórico de uso.
+                    c.dynamic = true;
+                    c
+                })
+                .collect();
             item
         })
         .collect()
@@ -1244,6 +1270,29 @@ impl Palette {
     }
 
     fn search(&mut self) {
+        if self.arg.as_ref().is_some_and(|a| a.list) {
+            let arg = self.arg.as_ref().unwrap();
+            let children = self.items.iter().find(|i| i.id == arg.source).map(|i| i.children.clone()).unwrap_or_default();
+            let tokens: Vec<String> = fold(self.edit.text.trim()).split_whitespace().map(String::from).collect();
+            self.results = if tokens.is_empty() {
+                children
+            } else {
+                let folded = fold_items(&children);
+                let mut scored: Vec<(i32, usize)> = children
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| score_item(&tokens, c, &folded[i]).map(|s| (s, i)))
+                    .collect();
+                scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+                scored.into_iter().map(|(_, i)| children[i].clone()).collect()
+            };
+            self.selected = 0;
+            self.top = 0;
+            self.confirm = None;
+            self.redraw();
+            self.animate_size();
+            return;
+        }
         if let Some(arg) = &self.arg {
             // Mantém o destino escolhido enquanto digita.
             let keep = if self.results.len() > 1 { self.selected.min(arg.choices.len().saturating_sub(1)) } else { 0 };
@@ -1594,7 +1643,9 @@ impl Palette {
             brush.SetColor(&rgba(255, 255, 255, 0.06));
             dc.FillRectangle(&rect(16.0, fy, W - 32.0, 1.0), &brush);
         }
-        let hint = if let Some(arg) = &self.arg {
+        let hint = if self.arg.as_ref().is_some_and(|a| a.list) {
+            if self.results.is_empty() { "Nada aqui   Esc voltar" } else { "↑↓ navegar   ↵ escolher   Esc voltar" }.to_string()
+        } else if let Some(arg) = &self.arg {
             if arg.choices.len() > 1 { "↑↓ escolher destino   ↵ enviar   Esc voltar" } else { "↵ enviar   Esc voltar" }.to_string()
         } else if self.results.is_empty() {
             "Nada encontrado".to_string()
@@ -1626,7 +1677,13 @@ impl Palette {
 
     /// Entra no modo argumento de um comando que recebe texto.
     fn enter_arg(&mut self, item: &Item) {
-        let (Act::Plugin { plugin, command }, Some(placeholder)) = (&item.act, &item.input) else { return };
+        let list = !item.children.is_empty();
+        let Act::Plugin { plugin, command } = &item.act else { return };
+        let placeholder = match (&item.input, list) {
+            (Some(p), _) => p.clone(),
+            (None, true) => "Filtrar…".to_string(),
+            (None, false) => return,
+        };
         let glyph = match &item.icon {
             Icon::Glyph(g) => g.clone(),
             _ => "E710".into(),
@@ -1636,8 +1693,10 @@ impl Palette {
             command: command.clone(),
             title: item.title.clone(),
             glyph,
-            placeholder: placeholder.clone(),
+            placeholder,
             choices: item.choices.clone(),
+            list,
+            source: item.id.clone(),
             query: self.edit.text.clone(),
         });
         self.results.clear();
@@ -1714,7 +1773,7 @@ impl Palette {
             entry.0 += 1;
             entry.1 = now_s();
         }
-        if item.input.is_some() && self.arg.is_none() {
+        if (item.input.is_some() || !item.children.is_empty()) && self.arg.is_none() {
             self.enter_arg(&item);
             return;
         }
@@ -1985,6 +2044,8 @@ mod tests {
             glyph: "E710".into(),
             placeholder: "O que precisa fazer?".into(),
             choices: Vec::new(),
+            list: false,
+            source: String::new(),
             query: "todo".into(),
         };
         // Sem texto: uma linha de instrução, que não envia nada.

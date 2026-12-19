@@ -1,0 +1,16 @@
+{
+  "id": "clipboard",
+  "name": "Área de transferência",
+  "description": "Histórico do que você copiou, na paleta: escolha um item para colar de novo.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-clipboard.exe",
+  "icon": "E77F",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "max_items", "title": "Itens no histórico", "type": "slider", "min": 10, "max": 200, "step": 10, "default": 50 },
+    { "key": "paste", "title": "Colar direto", "description": "Escolher um item cola no app em que você estava (senão, só copia).", "type": "toggle", "default": true },
+    { "key": "persist", "title": "Guardar ao reiniciar", "description": "Salva o histórico em disco (texto puro). Desligado, ele some ao fechar a ilha, como o Win+V.", "type": "toggle", "default": false },
+    { "key": "ignore_apps", "title": "Ignorar apps", "description": "O que estes apps copiam não entra no histórico (separados por vírgula). Gerenciadores de senha que marcam a cópia como privada já são ignorados.", "type": "text", "default": "KeePass.exe, KeePassXC.exe, 1Password.exe, Bitwarden.exe" }
+  ]
+}

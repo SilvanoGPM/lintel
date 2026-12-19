@@ -45,6 +45,7 @@ const BUNDLED: &[(&str, &str)] = &[
     (include_str!("../plugins/scripts/plugin.json"), include_str!("../plugins/scripts/logo.svg")),
     (include_str!("../plugins/favorites/plugin.json"), include_str!("../plugins/favorites/logo.svg")),
     (include_str!("../plugins/notion/plugin.json"), include_str!("../plugins/notion/logo.svg")),
+    (include_str!("../plugins/clipboard/plugin.json"), include_str!("../plugins/clipboard/logo.svg")),
 ];
 
 /// Logo SVG de um plugin instalado (`logo` do manifesto, dentro da pasta dele).

@@ -308,6 +308,10 @@ pub struct Command {
     /// a primeira selecionada). O Enter manda `value: { "text": "...", "choice": "<value>" }`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub choices: Vec<SettingOption>,
+    /// Sublista: escolhido na paleta, mostra estes comandos (pesquisáveis) no lugar da busca
+    /// (ex.: os itens do histórico da área de transferência). Eles não aparecem na busca geral.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<Command>,
     /// Importante para o usuário (ex.: script ou favorito fixado): a paleta o põe à frente.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
@@ -324,6 +328,7 @@ impl Command {
             confirm: false,
             input: None,
             choices: Vec::new(),
+            children: Vec::new(),
             pinned: false,
         }
     }
@@ -350,6 +355,11 @@ impl Command {
     /// Comando que recebe um texto digitado na paleta (placeholder do campo).
     pub fn input(mut self, placeholder: impl Into<String>) -> Self {
         self.input = Some(placeholder.into());
+        self
+    }
+    /// Sublista (ver [`Command::children`]).
+    pub fn children(mut self, children: Vec<Command>) -> Self {
+        self.children = children;
         self
     }
     /// Destinos do texto (ver [`Command::choices`]).

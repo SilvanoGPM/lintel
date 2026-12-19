@@ -52,6 +52,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-clipboard"
+version = "1.0.0"
+dependencies = [
+ "island-sdk",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "island-favorites"
 version = "1.0.0"
 dependencies = [
