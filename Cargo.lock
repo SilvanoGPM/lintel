@@ -61,6 +61,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-dev"
+version = "1.0.0"
+dependencies = [
+ "island-sdk",
+ "serde_json",
+ "windows",
+]
+
+[[package]]
 name = "island-favorites"
 version = "1.0.0"
 dependencies = [

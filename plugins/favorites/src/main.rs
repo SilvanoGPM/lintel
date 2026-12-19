@@ -418,7 +418,7 @@ fn view(cfg: &Settings, apps: &[App], cache: &Option<PathBuf>) -> View {
         }
         column(6.0, rows)
     });
-    View { compact: None, compact_shared: None, expanded, priority: 15, wants_visible: false, primary: false }
+    View { compact: None, compact_shared: None, expanded, priority: 15, wants_visible: false, primary: false, ambient: false }
 }
 
 fn commands(cfg: &Settings, apps: &[App]) -> Vec<Command> {

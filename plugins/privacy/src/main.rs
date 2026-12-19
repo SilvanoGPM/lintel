@@ -349,6 +349,7 @@ impl Plugin {
             priority: 100,
             wants_visible: self.cfg.keep_visible,
             primary: false,
+            ambient: false,
         });
     }
 }

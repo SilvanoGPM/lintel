@@ -395,6 +395,7 @@ impl Plugin {
             priority: 40,
             wants_visible: self.cfg.keep_visible && !paused,
             primary: false,
+            ambient: false,
         });
         self.publish_commands();
     }

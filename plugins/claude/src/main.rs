@@ -352,6 +352,7 @@ impl App {
             priority: 40,
             wants_visible: self.cfg.keep_visible && attention > 0,
             primary: false,
+            ambient: false,
         }
     }
 

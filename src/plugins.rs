@@ -17,7 +17,7 @@ use std::process::{Child, ChildStdin, Command as Process, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use island_sdk::{Alert, Command, HostMsg, IslandState, Manifest, Map, Node, PluginMsg, Value, View};
+use island_sdk::{Alert, Command, Compact, HostMsg, IslandState, Manifest, Map, Node, PluginMsg, Value, View};
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
@@ -48,6 +48,7 @@ const BUNDLED: &[(&str, &str)] = &[
     (include_str!("../plugins/clipboard/plugin.json"), include_str!("../plugins/clipboard/logo.svg")),
     (include_str!("../plugins/timer/plugin.json"), include_str!("../plugins/timer/logo.svg")),
     (include_str!("../plugins/privacy/plugin.json"), include_str!("../plugins/privacy/logo.svg")),
+    (include_str!("../plugins/dev/plugin.json"), include_str!("../plugins/dev/logo.svg")),
 ];
 
 /// Logo SVG de um plugin instalado (`logo` do manifesto, dentro da pasta dele).
@@ -516,6 +517,13 @@ impl Host {
         }
     }
 
+    /// A paleta abriu ou fechou: avisa os plugins (para atualizarem comandos que envelhecem).
+    pub fn set_palette_open(&mut self, open: bool) {
+        for i in 0..self.slots.len() {
+            self.send_index(i, &HostMsg::Palette { open });
+        }
+    }
+
     /// Clique "principal" (tocar/pausar): vai ao plugin de maior prioridade que o oferece.
     pub fn primary(&mut self) -> bool {
         let target = self
@@ -656,16 +664,11 @@ impl Host {
         let mut running: Vec<&Slot> = self.slots.iter().filter(|s| s.proc.is_some()).collect();
         // Estável: em empate, vale a ordem do catálogo.
         running.sort_by_key(|s| std::cmp::Reverse(s.view.priority));
-        let has_compact = |s: &Slot| s.view.compact.as_ref().is_some_and(|c| !c.is_empty());
+        let views: Vec<(&str, &View)> = running.iter().map(|s| (s.id(), &s.view)).collect();
+        let chosen = compose_compact(&views);
         let mut content = Content::default();
         let mut right: Vec<Placed> = Vec::new();
-        for slot in &running {
-            let others = running.iter().any(|o| o.id() != slot.id() && has_compact(o));
-            let compact = if others {
-                slot.view.compact_shared.as_ref().or(slot.view.compact.as_ref())
-            } else {
-                slot.view.compact.as_ref()
-            };
+        for (slot, compact) in running.iter().zip(chosen) {
             if let Some(compact) = compact {
                 for node in &compact.left {
                     content.left.push(Placed { plugin: slot.id().to_string(), node: node.clone() });
@@ -862,9 +865,58 @@ pub fn log_file(id: &str) -> PathBuf {
     log_path(id)
 }
 
+/// Que conteúdo de cada plugin entra na ilha compacta (na ordem de `views`, já por
+/// prioridade): `compact_shared` quando outro plugin (que não seja de fundo) também mostra algo;
+/// e o lado esquerdo dos plugins de fundo (`ambient`) só sem ninguém mais à esquerda.
+fn compose_compact(views: &[(&str, &View)]) -> Vec<Option<Compact>> {
+    let has_compact = |v: &View| !v.ambient && v.compact.as_ref().is_some_and(|c| !c.is_empty());
+    let mut chosen: Vec<Option<Compact>> = views
+        .iter()
+        .map(|(id, view)| {
+            let others = views.iter().any(|(o, v)| o != id && has_compact(v));
+            let compact = if others { view.compact_shared.as_ref().or(view.compact.as_ref()) } else { view.compact.as_ref() };
+            compact.cloned()
+        })
+        .collect();
+    let left_taken = views.iter().zip(&chosen).any(|((_, v), c)| !v.ambient && c.as_ref().is_some_and(|c| !c.left.is_empty()));
+    if left_taken {
+        for ((_, v), c) in views.iter().zip(chosen.iter_mut()) {
+            if let (true, Some(c)) = (v.ambient, c.as_mut()) {
+                c.left.clear();
+            }
+        }
+    }
+    chosen
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacta_de_fundo() {
+        use island_sdk::ui::text;
+        use island_sdk::TextStyle;
+        let side = |s: &str| vec![text(s, TextStyle::Body)];
+        let media = View { compact: Some(Compact { left: side("capa"), right: side("eq") }), priority: 50, ..Default::default() };
+        let dev = View { compact: Some(Compact { left: side("branch"), right: vec![] }), ambient: true, priority: 30, ..Default::default() };
+        let sysmon = View {
+            compact: Some(Compact { left: vec![], right: side("anel") }),
+            compact_shared: Some(Compact::default()),
+            priority: 10,
+            ..Default::default()
+        };
+        // Sem mídia: o dev fica à esquerda e o sysmon continua com o conjunto "sozinho".
+        let out = compose_compact(&[("dev", &dev), ("sysmon", &sysmon)]);
+        assert_eq!(out[0].as_ref().unwrap().left.len(), 1);
+        assert_eq!(out[1].as_ref().unwrap().right.len(), 1);
+        // Com mídia: o dev cede a esquerda; o sysmon vê outro plugin e usa o compartilhado.
+        let out = compose_compact(&[("media", &media), ("dev", &dev), ("sysmon", &sysmon)]);
+        assert_eq!(out[0].as_ref().unwrap().left.len(), 1);
+        assert!(out[1].as_ref().unwrap().left.is_empty());
+        assert!(out[2].as_ref().unwrap().right.is_empty());
+    }
+
 
     #[test]
     fn acha_o_manifesto_no_pacote() {

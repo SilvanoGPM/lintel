@@ -430,6 +430,7 @@ fn view(s: &Snapshot, cfg: &Settings) -> View {
         priority: 50,
         wants_visible: s.playing,
         primary: true,
+        ambient: false,
     }
 }
 

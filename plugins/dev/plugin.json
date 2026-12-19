@@ -1,0 +1,25 @@
+{
+  "id": "dev",
+  "name": "Desenvolvimento",
+  "description": "Acompanha o projeto em foco (VS Code, Cursor, Zed ou Explorer; Windows e WSL): techs, branch e estado do git na ilha, e as portas/processos do projeto. Na paleta, \"Portas e processos\" lista tudo o que está escutando, para encerrar e liberar uma porta.",
+  "version": "1.0.0",
+  "author": "Dynamic Island",
+  "main": "island-dev.exe",
+  "icon": "E943",
+  "logo": "logo.svg",
+  "settings": [
+    { "key": "sources", "title": "Detectar o projeto em", "description": "Janelas que dizem qual é o projeto em foco. Focar outro app limpa o projeto da ilha.", "type": "multi",
+      "options": [ { "value": "vscode", "label": "VS Code" }, { "value": "cursor", "label": "Cursor" }, { "value": "zed", "label": "Zed" }, { "value": "explorer", "label": "Explorer" } ],
+      "default": ["vscode", "cursor", "zed", "explorer"] },
+    { "key": "keep_on_terminal", "title": "Manter o projeto ao focar o terminal", "description": "Windows Terminal e consoles não limpam o projeto (o terminal costuma ser do mesmo projeto).", "type": "toggle", "default": true },
+    { "key": "show_compact", "title": "Mostrar na ilha compacta", "description": "À esquerda, quando não há música nela.", "type": "toggle", "default": true },
+    { "key": "compact", "title": "Na ilha compacta", "type": "multi",
+      "options": [ { "value": "techs", "label": "Techs" }, { "value": "branch", "label": "Branch" }, { "value": "changes", "label": "Mudanças" } ],
+      "default": ["techs", "branch", "changes"] },
+    { "key": "roots", "title": "Pastas de projetos", "description": "Para achar projetos que o editor ainda não conhece (cada subpasta vira um projeto). Os favoritos do plugin Favoritos também valem.", "type": "list", "item_title": "path", "add_label": "Adicionar pasta", "add_pick": "path",
+      "fields": [ { "key": "path", "title": "Pasta", "description": "Do Windows (C:\\...) ou do WSL (\\\\wsl.localhost\\Ubuntu\\home\\...).", "type": "path", "folder": true } ] },
+    { "key": "fetch_minutes", "title": "Buscar do remoto (git fetch)", "description": "Atualiza o ↑↓ em relação ao remoto, só no projeto em foco.", "type": "slider", "min": 0, "max": 60, "step": 5, "default": 0, "unit": " min", "min_label": "Nunca" },
+    { "key": "show_system", "title": "Processos do sistema na lista de portas", "description": "Serviços do Windows (encerrá-los costuma exigir administrador).", "type": "toggle", "default": false },
+    { "key": "ports_hotkey", "title": "Atalho de \"Portas e processos\"", "type": "hotkey", "command": "ports", "default": "" }
+  ]
+}

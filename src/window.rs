@@ -1355,6 +1355,7 @@ pub fn set_palette_open(open: bool) {
         if open {
             s.opened_by_hotkey = false;
         }
+        s.host.set_palette_open(open);
         s.hwnd
     }) else {
         return;

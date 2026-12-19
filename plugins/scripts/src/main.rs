@@ -318,6 +318,7 @@ fn view(cfg: &Settings, running: &[Running], armed: &[String]) -> View {
         priority: 20,
         wants_visible: !running.is_empty(),
         primary: false,
+        ambient: false,
     }
 }
 

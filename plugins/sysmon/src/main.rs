@@ -483,6 +483,7 @@ fn view(s: &Settings, r: &Reading) -> View {
         priority: 10,
         wants_visible: false,
         primary: false,
+        ambient: false,
     }
 }
 

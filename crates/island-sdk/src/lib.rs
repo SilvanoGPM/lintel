@@ -238,6 +238,9 @@ pub enum HostMsg {
     Primary,
     /// Mensagem de fora (`dynamic-island.exe --send <plugin>` com JSON no stdin).
     External { data: Value },
+    /// A paleta de comandos abriu (`open: true`) ou fechou. Para plugins com comandos que
+    /// envelhecem (ex.: portas em uso) atualizarem a lista só enquanto ela está à vista.
+    Palette { open: bool },
     Shutdown,
 }
 
@@ -280,6 +283,11 @@ pub struct View {
     /// Tem uma ação principal para o clique na ilha compacta ([`HostMsg::Primary`]).
     #[serde(default)]
     pub primary: bool,
+    /// Conteúdo de fundo (ex.: o projeto em foco): na ilha compacta não conta como "outro
+    /// plugin" para o `compact_shared` dos demais, e o lado esquerdo dele só aparece quando
+    /// nenhum plugin que não seja de fundo tem algo à esquerda (ex.: a música tocando).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ambient: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
