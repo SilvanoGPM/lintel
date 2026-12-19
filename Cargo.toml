@@ -4,17 +4,19 @@ version = "0.1.0"
 edition = "2021"
 
 [workspace]
-members = [".", "crates/island-sdk", "crates/island-http", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy", "plugins/dev", "plugins/cleanup"]
-default-members = [".", "crates/island-sdk", "crates/island-http", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy", "plugins/dev", "plugins/cleanup"]
+members = [".", "crates/island-sdk", "crates/island-http", "crates/island-ui", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy", "plugins/dev", "plugins/cleanup", "plugins/habits"]
+default-members = [".", "crates/island-sdk", "crates/island-http", "crates/island-ui", "plugins/media", "plugins/sysmon", "plugins/scripts", "plugins/claude", "plugins/favorites", "plugins/notion", "plugins/clipboard", "plugins/timer", "plugins/privacy", "plugins/dev", "plugins/cleanup", "plugins/habits"]
 
 [workspace.dependencies]
 island-sdk = { path = "crates/island-sdk" }
 island-http = { path = "crates/island-http" }
+island-ui = { path = "crates/island-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dependencies]
 island-sdk = { workspace = true }
+island-ui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 windows-numerics = "0.2"

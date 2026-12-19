@@ -7,6 +7,7 @@ name = "dynamic-island"
 version = "0.1.0"
 dependencies = [
  "island-sdk",
+ "island-ui",
  "serde",
  "serde_json",
  "windows",
@@ -90,6 +91,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-habits"
+version = "1.0.0"
+dependencies = [
+ "island-sdk",
+ "island-ui",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-numerics",
+]
+
+[[package]]
 name = "island-http"
 version = "0.1.0"
 dependencies = [
@@ -157,6 +170,13 @@ version = "1.0.0"
 dependencies = [
  "island-sdk",
  "serde_json",
+ "windows",
+]
+
+[[package]]
+name = "island-ui"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 
