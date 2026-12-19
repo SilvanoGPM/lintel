@@ -198,6 +198,32 @@ fn claude_ancestor(table: &HashMap<u32, Proc>) -> Option<u32> {
     None
 }
 
+/// O `wsl.exe` do terminal acima deste processo (o hook veio de dentro do WSL): o mais alto
+/// da sequência de `wsl.exe`, que é o que está preso ao console da aba.
+fn wsl_ancestor(table: &HashMap<u32, Proc>) -> Option<u32> {
+    let mut pid = table.get(&unsafe { GetCurrentProcessId() })?.parent;
+    let mut found = None;
+    for _ in 0..16 {
+        let Some(proc) = table.get(&pid) else { break };
+        if proc.exe == "wsl.exe" {
+            found = Some(pid);
+        } else if found.is_some() {
+            break;
+        }
+        if proc.parent == 0 || proc.parent == pid {
+            break;
+        }
+        pid = proc.parent;
+    }
+    found
+}
+
+/// Valor de `--nome=valor` nos argumentos.
+fn arg_value(name: &str) -> Option<String> {
+    let prefix = format!("--{name}=");
+    std::env::args().find_map(|a| a.strip_prefix(&prefix).map(str::to_string)).filter(|v| !v.is_empty())
+}
+
 /// Janela de topo do terminal onde o processo `pid` roda (Windows Terminal, conhost...).
 fn terminal_window(pid: u32) -> Option<HWND> {
     unsafe {
@@ -227,6 +253,16 @@ pub fn run_send(plugin: &str) -> ! {
         if let Some(pid) = claude_ancestor(&table) {
             map.insert("_claude_pid".into(), json!(pid));
             if let Some(hwnd) = terminal_window(pid) {
+                map.insert("_hwnd".into(), json!(hwnd.0 as isize));
+            }
+        } else if let Some(distro) = arg_value("wsl-distro") {
+            // Hook do Claude dentro do WSL: o PID (do Linux) vem no comando (`$PPID`), e a
+            // janela é a do `wsl.exe` do terminal.
+            map.insert("_wsl_distro".into(), json!(distro));
+            if let Some(pid) = arg_value("wsl-pid").and_then(|p| p.parse::<u32>().ok()) {
+                map.insert("_wsl_pid".into(), json!(pid));
+            }
+            if let Some(hwnd) = wsl_ancestor(&table).and_then(terminal_window) {
                 map.insert("_hwnd".into(), json!(hwnd.0 as isize));
             }
         }

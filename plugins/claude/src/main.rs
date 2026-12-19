@@ -4,18 +4,26 @@
 //! Os avisos chegam pelos hooks do Claude Code: cada evento roda
 //! `dynamic-island.exe --send claude`, que repassa o JSON do hook (mais o PID do `claude` e a
 //! janela do terminal dele) a este plugin. "Instalar" acrescenta esses hooks ao
-//! `settings.json` do Claude Code (com backup) sem mexer no resto do arquivo.
+//! `settings.json` do Claude Code (com backup) sem mexer no resto do arquivo, no Windows e
+//! nas distros do WSL que têm o Claude Code (lá o hook chama o `.exe` da ilha pelo interop e
+//! passa o PID do `claude` do Linux).
+//!
+//! Com a ilha à vista, o cabeçalho também mostra o uso semanal do plano (ver [`usage`]).
 
 #![windows_subsystem = "windows"]
 
+mod usage;
+mod wsl;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant, SystemTime};
 
 use island_sdk::ui::*;
 use island_sdk::{
-    ellipsize, json, run, setting, Alert, Command, Compact, Ctx, Event, HostMsg, IslandState, Map, Node, TextStyle,
-    Value, View,
+    ellipsize, json, run, setting, Alert, Command, Compact, Ctx, Event, HostMsg, IslandState, Map, Node, NodeKind,
+    TextStyle, Value, View,
 };
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -69,6 +77,8 @@ struct Settings {
     keep_visible: bool,
     show_compact: bool,
     sound: bool,
+    /// Mostra (e consulta) o uso semanal do plano.
+    show_usage: bool,
     settings_path: PathBuf,
 }
 
@@ -89,6 +99,7 @@ impl Settings {
             keep_visible: setting(v, "keep_visible", true),
             show_compact: setting(v, "show_compact", true),
             sound: setting(v, "sound", false),
+            show_usage: setting(v, "show_usage", true),
             settings_path,
         }
     }
@@ -111,6 +122,8 @@ struct Session {
     state: State,
     turn_start: Option<Instant>,
     pid: Option<u32>,
+    /// Sessão dentro do WSL: (distro, PID do `claude` no Linux).
+    wsl: Option<(String, u32)>,
     hwnd: Option<isize>,
     message: String,
     updated: Instant,
@@ -174,6 +187,17 @@ fn claude_processes() -> Vec<u32> {
     pids
 }
 
+/// Eventos das threads de consulta.
+enum Custom {
+    Wsl(Vec<wsl::Scan>),
+    Usage(Result<usage::Usage, usage::Error>),
+}
+
+/// Consultas ao WSL e ao uso do plano: só com a ilha à vista e com estes intervalos.
+const WSL_EVERY: Duration = Duration::from_secs(10);
+const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Default)]
 struct App {
     cfg: Settings,
     sessions: BTreeMap<String, Session>,
@@ -182,6 +206,30 @@ struct App {
     installed: bool,
     /// Última vez que a ilha foi expandida (você viu as sessões).
     seen_at: Option<Instant>,
+    /// Distros do WSL rodando, da última leitura.
+    wsl: Vec<wsl::Scan>,
+    /// Quando a última leitura *começou* (o que ela viu vale até ali).
+    wsl_at: Option<Instant>,
+    wsl_busy: bool,
+    wsl_started: Option<Instant>,
+    /// Uso do plano (último lido) e quando.
+    usage: Option<usage::Usage>,
+    usage_at: Option<Instant>,
+    usage_busy: bool,
+    /// Depois de um 429 ou de um token recusado: não consulta antes disto.
+    usage_wait: Option<Instant>,
+    /// Onde o último uso fica guardado (para aparecer logo ao abrir).
+    usage_cache: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings::from(&Value::Null)
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
 impl App {
@@ -190,6 +238,9 @@ impl App {
         let cwd = data.get("cwd").and_then(Value::as_str).unwrap_or("").to_string();
         let pid = data.get("_claude_pid").and_then(Value::as_u64).map(|p| p as u32);
         let hwnd = data.get("_hwnd").and_then(Value::as_i64).map(|h| h as isize);
+        let wsl = data.get("_wsl_distro").and_then(Value::as_str).and_then(|d| {
+            data.get("_wsl_pid").and_then(Value::as_u64).map(|p| (d.to_string(), p as u32))
+        });
         let session = self.sessions.entry(id.clone()).or_insert_with(|| Session {
             id,
             project: project_name(&cwd),
@@ -197,6 +248,7 @@ impl App {
             state: State::Idle,
             turn_start: None,
             pid,
+            wsl: wsl.clone(),
             hwnd,
             message: String::new(),
             updated: Instant::now(),
@@ -208,6 +260,9 @@ impl App {
         }
         if pid.is_some() {
             session.pid = pid;
+        }
+        if wsl.is_some() {
+            session.wsl = wsl;
         }
         if hwnd.is_some() {
             session.hwnd = hwnd;
@@ -307,10 +362,104 @@ impl App {
     fn prune(&mut self) {
         self.processes = claude_processes();
         let alive = &self.processes;
-        self.sessions.retain(|_, s| match s.pid {
-            Some(pid) => alive.contains(&pid),
-            None => s.updated.elapsed() < Duration::from_secs(6 * 3600),
+        let (scans, scanned) = (&self.wsl, self.wsl_at);
+        self.sessions.retain(|_, s| match (&s.wsl, s.pid) {
+            // No WSL: só com uma leitura feita depois do último evento da sessão (senão uma
+            // sessão nova sairia antes de o `ps` a ver).
+            (Some((distro, pid)), _) => match scanned.filter(|t| *t > s.updated) {
+                Some(_) => scans.iter().any(|x| x.distro.eq_ignore_ascii_case(distro) && x.claude.contains(pid)),
+                None => true,
+            },
+            (None, Some(pid)) => alive.contains(&pid),
+            (None, None) => s.updated.elapsed() < Duration::from_secs(6 * 3600),
         });
+    }
+
+    fn process_count(&self) -> usize {
+        self.processes.len() + self.wsl.iter().map(|s| s.claude.len()).sum::<usize>()
+    }
+
+    fn wsl_hooked(&self) -> Vec<&str> {
+        self.wsl.iter().filter(|s| s.hooked).map(|s| s.distro.as_str()).collect()
+    }
+
+    /// Lê as distros do WSL numa thread (só com a ilha à vista; no máximo a cada 10 s).
+    fn request_wsl(&mut self, tx: &Sender<Event<Custom>>) {
+        if self.wsl_busy || self.wsl_at.is_some_and(|t| t.elapsed() < WSL_EVERY) {
+            return;
+        }
+        self.wsl_busy = true;
+        self.wsl_started = Some(Instant::now());
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Event::Custom(Custom::Wsl(wsl::scan_running())));
+        });
+    }
+
+    /// Consulta o uso do plano numa thread (no máximo a cada 5 min; respeita o 429).
+    fn request_usage(&mut self, tx: &Sender<Event<Custom>>) {
+        let fresh = self.usage_at.is_some_and(|t| t.elapsed() < USAGE_EVERY);
+        let waiting = self.usage_wait.is_some_and(|t| Instant::now() < t);
+        // `ISLAND_CLAUDE_USAGE_OFFLINE=1`: testes; mostra só o último valor guardado.
+        let offline = std::env::var_os("ISLAND_CLAUDE_USAGE_OFFLINE").is_some();
+        if !self.cfg.show_usage || offline || self.usage_busy || fresh || waiting {
+            return;
+        }
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+        let mut files = vec![home.join(".claude").join(".credentials.json")];
+        // O do Windows primeiro; os das distros (já rodando) entram como alternativa.
+        files.extend(self.wsl.iter().filter(|s| s.has_claude_dir).filter_map(|s| s.claude_file(".credentials.json")));
+        self.usage_busy = true;
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = match usage::best_token(&files, now_ms()) {
+                Some(token) => usage::fetch(&token),
+                None => Err(usage::Error::Unauthorized),
+            };
+            let _ = tx.send(Event::Custom(Custom::Usage(result)));
+        });
+    }
+
+    fn on_usage(&mut self, result: Result<usage::Usage, usage::Error>) -> Option<String> {
+        self.usage_busy = false;
+        self.usage_at = Some(Instant::now());
+        match result {
+            Ok(u) => {
+                self.usage_wait = None;
+                if let Some(path) = &self.usage_cache {
+                    let saved = json!({ "week": u.week, "week_resets": u.week_resets, "session": u.session });
+                    if let Some(dir) = path.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    let _ = std::fs::write(path, saved.to_string());
+                }
+                self.usage = Some(u);
+                None
+            }
+            Err(usage::Error::RateLimited(secs)) => {
+                self.usage_wait = Some(Instant::now() + Duration::from_secs(secs));
+                Some(format!("uso do plano: limite de consultas, de novo em {secs} s"))
+            }
+            Err(usage::Error::Unauthorized) => {
+                // Sem token válido (vencido ou recusado): o Claude Code renova quando você
+                // usa. Tenta de novo mais tarde; fica o último valor.
+                self.usage_wait = Some(Instant::now() + Duration::from_secs(15 * 60));
+                Some("uso do plano: sem token válido do Claude Code (fica o último valor)".into())
+            }
+            Err(usage::Error::Other(e)) => Some(format!("uso do plano: {e}")),
+        }
+    }
+
+    fn load_usage_cache(&mut self) {
+        let Some(path) = &self.usage_cache else { return };
+        let Some(v) = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) else { return };
+        if let Some(week) = v.get("week").and_then(Value::as_f64) {
+            self.usage = Some(usage::Usage {
+                week: week as f32,
+                week_resets: v.get("week_resets").and_then(Value::as_str).map(str::to_string),
+                session: v.get("session").and_then(Value::as_f64).map(|x| x as f32),
+            });
+        }
     }
 
     fn working(&self) -> usize {
@@ -357,27 +506,39 @@ impl App {
     }
 
     fn expanded(&self) -> Node {
-        let count = self.processes.len();
-        let header = row_gap(
-            8.0,
-            vec![
-                // Na expandida o logo do título fica parado: quem gira é a sessão que trabalha.
-                // Chave própria: com a mesma da compacta, a ilha trataria os dois como um só
-                // elemento e o da compacta herdaria este (parado, sempre laranja).
-                burst(17.0, ORANGE, false).key("spark-title"),
-                text("Claude Code", TextStyle::Label),
-                spacer(),
-                text_color(
-                    match count {
-                        0 => "nenhum processo".to_string(),
-                        1 => "1 processo".to_string(),
-                        n => format!("{n} processos"),
-                    },
-                    TextStyle::Caption,
-                    "dim",
-                ),
-            ],
-        );
+        let count = self.process_count();
+        let mut head = vec![
+            // Na expandida o logo do título fica parado: quem gira é a sessão que trabalha.
+            // Chave própria: com a mesma da compacta, a ilha trataria os dois como um só
+            // elemento e o da compacta herdaria este (parado, sempre laranja).
+            burst(17.0, ORANGE, false).key("spark-title"),
+            text("Claude Code", TextStyle::Label),
+            spacer(),
+            text_color(
+                match count {
+                    0 => "nenhum processo".to_string(),
+                    1 => "1 processo".to_string(),
+                    n => format!("{n} processos"),
+                },
+                TextStyle::Caption,
+                "dim",
+            ),
+        ];
+        if let Some(u) = self.usage.as_ref().filter(|_| self.cfg.show_usage) {
+            // Uso semanal do plano: anel (cor pelo valor) e a porcentagem.
+            head.push(gap(4.0));
+            head.push(node(NodeKind::Ring {
+                value: (u.week / 100.0).clamp(0.0, 1.0),
+                size: 18.0,
+                thickness: 2.5,
+                color: None,
+                label: None,
+                icon: None,
+                caption: None,
+            }));
+            head.push(text_color(format!("{:.0}% semana", u.week), TextStyle::Caption, "dim"));
+        }
+        let header = row_gap(8.0, head);
         let mut rows = vec![header];
         let mut sessions: Vec<&Session> = self.sessions.values().collect();
         // Quem precisa de você primeiro; depois os que trabalham; depois os mais recentes.
@@ -446,12 +607,11 @@ impl App {
     }
 
     fn status(&self) -> String {
-        let integration = if self.installed { "Integração instalada" } else { "Integração não instalada" };
-        format!(
-            "{integration} · {} processo(s) · {} sessão(ões)",
-            self.processes.len(),
-            self.sessions.len()
-        )
+        let integration = if self.installed || !self.wsl_hooked().is_empty() { "Integração instalada" } else { "Integração não instalada" };
+        let hooked = self.wsl_hooked();
+        let wsl = if hooked.is_empty() { String::new() } else { format!(" (WSL: {})", hooked.join(", ")) };
+        let week = self.usage.as_ref().filter(|_| self.cfg.show_usage).map(|u| format!(" · uso semanal {:.0}%", u.week)).unwrap_or_default();
+        format!("{integration}{wsl} · {} processo(s) · {} sessão(ões){week}", self.process_count(), self.sessions.len())
     }
 
     fn focus(&self, session: &str) {
@@ -501,6 +661,18 @@ fn hook_command(host_exe: &str) -> String {
     } else {
         format!("{exe} {MARK}")
     }
+}
+
+/// Sobe de `$PPID` até o processo do `claude` (o primeiro argumento termina em `claude` ou o
+/// segundo é o `cli.js` do pacote), para o caso de o hook rodar por um shell intermediário.
+/// Não achou em 8 passos: fica o `$PPID`.
+const WSL_FIND_CLAUDE: &str = r#"p=$PPID; i=0; while [ $i -lt 8 ] && [ "$p" -gt 1 ] && ! tr '\0' '\n' </proc/$p/cmdline 2>/dev/null | head -2 | grep -Eq '(^|/)claude$|claude-code/'; do p=$(sed 's/.*) //' /proc/$p/stat | cut -d' ' -f2); i=$((i+1)); done; [ "$p" -gt 1 ] || p=$PPID;"#;
+
+/// Comando do hook dentro do WSL (roda no `sh`): o `.exe` da ilha pelo caminho do Linux, com o
+/// PID do `claude` e a distro.
+fn wsl_hook_command(exe: &str, distro: &str) -> String {
+    let q = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    format!("{WSL_FIND_CLAUDE} {} {MARK} --wsl-pid=$p --wsl-distro={}", q(exe), q(distro))
 }
 
 fn is_ours(hook: &Value) -> bool {
@@ -564,15 +736,14 @@ fn strip_ours(hooks: &mut Map<String, Value>) -> usize {
     removed
 }
 
-/// Acrescenta (ou atualiza) os hooks da ilha. O resto do arquivo fica igual.
-fn install_hooks(map: &mut Map<String, Value>, host_exe: &str) {
+/// Acrescenta (ou atualiza) os hooks da ilha, rodando `command`. O resto do arquivo fica igual.
+fn install_hooks(map: &mut Map<String, Value>, command: &str) {
     let hooks = map.entry("hooks").or_insert_with(|| json!({}));
     if !hooks.is_object() {
         *hooks = json!({});
     }
     let hooks = hooks.as_object_mut().expect("objeto");
     strip_ours(hooks);
-    let command = hook_command(host_exe);
     for event in HOOK_EVENTS {
         let groups = hooks.entry(event.to_string()).or_insert_with(|| json!([]));
         if !groups.is_array() {
@@ -599,7 +770,7 @@ fn install(cfg: &Settings, host_exe: &str) -> Result<String, String> {
     }
     let mut map = read_settings(&cfg.settings_path)?;
     let saved = backup(&cfg.settings_path)?;
-    install_hooks(&mut map, host_exe);
+    install_hooks(&mut map, &hook_command(host_exe));
     write_settings(&cfg.settings_path, map)?;
     Ok(match saved {
         Some(b) => format!("Backup em {}", b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
@@ -608,7 +779,11 @@ fn install(cfg: &Settings, host_exe: &str) -> Result<String, String> {
 }
 
 fn uninstall(cfg: &Settings) -> Result<usize, String> {
-    let mut map = read_settings(&cfg.settings_path)?;
+    uninstall_at(&cfg.settings_path)
+}
+
+fn uninstall_at(path: &Path) -> Result<usize, String> {
+    let mut map = read_settings(path)?;
     let Some(hooks) = map.get_mut("hooks").and_then(Value::as_object_mut) else { return Ok(0) };
     let removed = strip_ours(hooks);
     if removed == 0 {
@@ -617,9 +792,54 @@ fn uninstall(cfg: &Settings) -> Result<usize, String> {
     if hooks.is_empty() {
         map.remove("hooks");
     }
-    backup(&cfg.settings_path)?;
-    write_settings(&cfg.settings_path, map)?;
+    backup(path)?;
+    write_settings(path, map)?;
     Ok(removed)
+}
+
+/// `settings.json` do Claude Code em cada distro que tem `~/.claude` (pode acordar distros
+/// paradas: só ao instalar/remover).
+fn wsl_settings() -> Vec<(String, PathBuf)> {
+    wsl::installed()
+        .into_iter()
+        .filter_map(|d| {
+            let (home, has_claude) = wsl::home(&d)?;
+            has_claude.then(|| {
+                let path = wsl::unc(&d, &format!("{}/.claude/settings.json", home.trim_end_matches('/')));
+                (d, path)
+            })
+        })
+        .collect()
+}
+
+/// Instala nas distros do WSL. Devolve as distros instaladas e os erros.
+fn install_wsl(host_exe: &str) -> (Vec<String>, Vec<String>) {
+    let (mut done, mut errors) = (Vec::new(), Vec::new());
+    for (distro, path) in wsl_settings() {
+        let result = (|| {
+            let exe = wsl::linux_path(&distro, host_exe).ok_or("não achei a ilha vista do WSL (interop desligado?)")?;
+            let mut map = read_settings(&path)?;
+            backup(&path)?;
+            install_hooks(&mut map, &wsl_hook_command(&exe, &distro));
+            write_settings(&path, map)
+        })();
+        match result {
+            Ok(()) => done.push(distro),
+            Err(e) => errors.push(format!("{distro}: {e}")),
+        }
+    }
+    (done, errors)
+}
+
+fn uninstall_wsl() -> (usize, Vec<String>) {
+    let (mut removed, mut errors) = (0, Vec::new());
+    for (distro, path) in wsl_settings() {
+        match uninstall_at(&path) {
+            Ok(n) => removed += n,
+            Err(e) => errors.push(format!("{distro}: {e}")),
+        }
+    }
+    (removed, errors)
 }
 
 // --- Laço principal ---------------------------------------------------------------------------
@@ -638,15 +858,8 @@ fn info_alert(title: &str, body: &str, ok: bool) -> Alert {
 }
 
 fn main() {
-    run::<()>(|ctx: Ctx, rx, _tx| {
-        let mut app = App {
-            cfg: Settings::from(&Value::Null),
-            sessions: BTreeMap::new(),
-            processes: Vec::new(),
-            host_exe: String::new(),
-            installed: false,
-            seen_at: None,
-        };
+    run::<Custom>(|ctx: Ctx, rx, tx| {
+        let mut app = App::default();
         let publish = |ctx: &Ctx, app: &App| {
             ctx.view(app.view());
             ctx.commands(app.commands());
@@ -672,9 +885,11 @@ fn main() {
                 Err(_) => break,
             };
             match event {
-                Some(Event::Host(HostMsg::Init { settings, host_exe, .. })) => {
+                Some(Event::Host(HostMsg::Init { settings, host_exe, data_dir, .. })) => {
                     app.cfg = Settings::from(&settings);
                     app.host_exe = host_exe;
+                    app.usage_cache = Some(PathBuf::from(data_dir).join("cache").join("claude-usage.json"));
+                    app.load_usage_cache();
                     app.installed = hooks_installed(&app.cfg.settings_path);
                     app.prune();
                     publish(&ctx, &app);
@@ -695,6 +910,8 @@ fn main() {
                     }
                     if visible && !was {
                         app.prune();
+                        app.request_wsl(&tx);
+                        app.request_usage(&tx);
                         publish(&ctx, &app);
                     }
                 }
@@ -730,21 +947,40 @@ fn main() {
                         ctx.dismiss(&format!("claude-{session}"));
                     } else {
                         match id.as_str() {
-                            "install" => match install(&app.cfg, &app.host_exe) {
-                                Ok(note) => {
-                                    app.installed = true;
-                                    ctx.alert(info_alert("Integração com o Claude Code instalada", &note, true));
+                            "install" => {
+                                let windows = install(&app.cfg, &app.host_exe);
+                                let (distros, wsl_errors) = install_wsl(&app.host_exe);
+                                let mut notes = Vec::new();
+                                match &windows {
+                                    Ok(note) => notes.push(format!("Windows ({note})")),
+                                    Err(e) => notes.push(format!("Windows: {e}")),
                                 }
-                                Err(e) => ctx.alert(info_alert("Não foi possível instalar", &e, false)),
-                            },
-                            "uninstall" => match uninstall(&app.cfg) {
-                                Ok(0) => ctx.alert(info_alert("Nada para remover", "Os hooks da ilha não estavam instalados.", true)),
-                                Ok(n) => {
-                                    app.installed = false;
-                                    ctx.alert(info_alert("Integração removida", &format!("{n} hook(s) da ilha removidos (backup feito)."), true));
+                                if !distros.is_empty() {
+                                    notes.push(format!("WSL: {}", distros.join(", ")));
                                 }
-                                Err(e) => ctx.alert(info_alert("Não foi possível remover", &e, false)),
-                            },
+                                notes.extend(wsl_errors.iter().map(|e| format!("WSL {e}")));
+                                let ok = windows.is_ok() || !distros.is_empty();
+                                let title = if ok { "Integração com o Claude Code instalada" } else { "Não foi possível instalar" };
+                                ctx.alert(info_alert(title, &notes.join(" · "), ok && wsl_errors.is_empty()));
+                                app.wsl_at = None;
+                                app.request_wsl(&tx);
+                            }
+                            "uninstall" => {
+                                let windows = uninstall(&app.cfg);
+                                let (wsl_removed, wsl_errors) = uninstall_wsl();
+                                let removed = windows.as_ref().copied().unwrap_or(0) + wsl_removed;
+                                let mut errors: Vec<String> = windows.err().into_iter().collect();
+                                errors.extend(wsl_errors);
+                                if !errors.is_empty() {
+                                    ctx.alert(info_alert("Não foi possível remover tudo", &errors.join(" · "), false));
+                                } else if removed == 0 {
+                                    ctx.alert(info_alert("Nada para remover", "Os hooks da ilha não estavam instalados.", true));
+                                } else {
+                                    ctx.alert(info_alert("Integração removida", &format!("{removed} hook(s) da ilha removidos (backup feito)."), true));
+                                }
+                                app.wsl_at = None;
+                                app.request_wsl(&tx);
+                            }
                             "test" => ctx.alert(Alert {
                                 action: None,
                                 ..alert("test", "Claude terminou · 42 s", "meu-projeto · Pronto! Os testes passaram e o PR está aberto.", "E73E", 6000)
@@ -755,10 +991,27 @@ fn main() {
                     }
                     publish(&ctx, &app);
                 }
+                Some(Event::Custom(Custom::Wsl(scans))) => {
+                    app.wsl_busy = false;
+                    app.wsl = scans;
+                    app.wsl_at = app.wsl_started.take();
+                    app.prune();
+                    publish(&ctx, &app);
+                }
+                Some(Event::Custom(Custom::Usage(result))) => {
+                    if let Some(note) = app.on_usage(result) {
+                        ctx.log(note);
+                    }
+                    publish(&ctx, &app);
+                }
                 Some(Event::Host(HostMsg::Shutdown)) => break,
                 Some(_) => {}
                 None => {
                     app.prune();
+                    if visible {
+                        app.request_wsl(&tx);
+                        app.request_usage(&tx);
+                    }
                     publish(&ctx, &app);
                     next_poll = Instant::now() + period;
                     continue;
@@ -783,8 +1036,8 @@ mod tests {
             r#"{ "model": "opus", "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "echo hi" } ] } ] }, "theme": "dark" }"#,
         )
         .unwrap();
-        install_hooks(&mut map, EXE);
-        install_hooks(&mut map, EXE); // de novo: não duplica
+        install_hooks(&mut map, &hook_command(EXE));
+        install_hooks(&mut map, &hook_command(EXE)); // de novo: não duplica
         let keys: Vec<&String> = map.keys().collect();
         assert_eq!(keys, ["model", "hooks", "theme"]);
         let stop = map["hooks"]["Stop"].as_array().unwrap();
@@ -802,20 +1055,39 @@ mod tests {
     }
 
     #[test]
+    fn sessoes_do_wsl() {
+        let mut app = App::default();
+        let hook = json!({ "session_id": "w1", "cwd": "/home/me/api", "hook_event_name": "UserPromptSubmit", "_wsl_distro": "Ubuntu", "_wsl_pid": 4321 });
+        app.on_hook(&hook);
+        assert_eq!(app.sessions["w1"].project, "api");
+        assert_eq!(app.sessions["w1"].wsl, Some(("Ubuntu".into(), 4321)));
+        // Leitura antiga (antes do evento): não decide nada.
+        app.wsl_at = Some(Instant::now() - Duration::from_secs(60));
+        app.prune();
+        assert!(app.sessions.contains_key("w1"));
+        // Leitura nova com o processo vivo: fica; sem ele: sai.
+        app.wsl = vec![wsl::Scan { distro: "Ubuntu".into(), claude: vec![4321], ..Default::default() }];
+        app.wsl_at = Some(Instant::now() + Duration::from_millis(1));
+        app.prune();
+        assert!(app.sessions.contains_key("w1"));
+        assert_eq!(app.process_count(), app.processes.len() + 1);
+        app.wsl[0].claude.clear();
+        app.prune();
+        assert!(app.sessions.is_empty());
+        // Hook do WSL: aspas para o sh e a marca da ilha.
+        let cmd = wsl_hook_command("/mnt/c/Users/x/dynamic-island.exe", "Ubuntu");
+        assert!(cmd.ends_with("'/mnt/c/Users/x/dynamic-island.exe' --send claude --wsl-pid=$p --wsl-distro='Ubuntu'"));
+        assert!(is_ours(&json!({ "command": cmd })));
+    }
+
+    #[test]
     fn quotes_paths_with_spaces() {
         assert_eq!(hook_command(r"C:\Program Files\Island\dynamic-island.exe"), "\"C:/Program Files/Island/dynamic-island.exe\" --send claude");
     }
 
     #[test]
     fn hook_flow() {
-        let mut app = App {
-            cfg: Settings::from(&json!({ "min_turn_s": 0 })),
-            sessions: BTreeMap::new(),
-            processes: Vec::new(),
-            host_exe: String::new(),
-            installed: true,
-            seen_at: None,
-        };
+        let mut app = App { cfg: Settings::from(&json!({ "min_turn_s": 0 })), installed: true, ..Default::default() };
         let base = json!({ "session_id": "s1", "cwd": "C:\\proj\\meu-app" });
         let with = |event: &str, extra: Value| {
             let mut v = base.clone();

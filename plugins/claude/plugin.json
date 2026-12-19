@@ -1,14 +1,14 @@
 {
   "id": "claude",
   "name": "Claude Code",
-  "description": "Avisa quando o Claude Code pede permissão, espera você ou termina uma tarefa, e mostra as sessões e processos ativos.",
+  "description": "Avisa quando o Claude Code (Windows ou WSL) pede permissão, espera você ou termina uma tarefa, e mostra as sessões, os processos ativos e o uso semanal do plano.",
   "version": "1.0.0",
   "author": "Dynamic Island",
   "main": "island-claude.exe",
   "icon": "E99A",
   "logo": "logo.svg",
   "settings": [
-    { "key": "install", "title": "Integração com o Claude Code", "description": "Adiciona hooks ao settings.json do Claude Code (com backup) para a ilha receber os avisos.", "type": "button", "label": "Instalar" },
+    { "key": "install", "title": "Integração com o Claude Code", "description": "Adiciona hooks ao settings.json do Claude Code (com backup) para a ilha receber os avisos: no Windows e em cada distro do WSL que tem o Claude Code.", "type": "button", "label": "Instalar" },
     { "key": "uninstall", "title": "Remover integração", "description": "Tira só os hooks da ilha; o resto do arquivo fica como está.", "type": "button", "label": "Remover" },
     { "key": "test", "title": "Testar aviso", "description": "Mostra um aviso de exemplo na ilha.", "type": "button", "label": "Testar" },
     { "key": "alert_permission", "title": "Avisar quando pedir permissão", "type": "toggle", "default": true },
@@ -18,6 +18,7 @@
     { "key": "keep_visible", "title": "Ilha à vista enquanto o Claude espera você", "description": "Com a opção \"visível enquanto toca mídia\" ligada, vale também para o Claude.", "type": "toggle", "default": true },
     { "key": "show_compact", "title": "Indicador na ilha compacta", "description": "O logo do Claude conta o estado: pontas em onda enquanto trabalha, piscando quando espera você e verde quando termina (até você abrir a ilha).", "type": "toggle", "default": true },
     { "key": "sound", "title": "Som nos avisos", "type": "toggle", "default": false },
+    { "key": "show_usage", "title": "Uso semanal do plano", "description": "Anel com a porcentagem do limite semanal ao lado dos processos. Usa a conta em que o Claude Code está logado (consulta a cada 5 min, só com a ilha à vista).", "type": "toggle", "default": true },
     { "key": "settings_path", "title": "Arquivo de configurações do Claude Code", "description": "Vazio = %USERPROFILE%\\.claude\\settings.json", "type": "path", "default": "", "filter": "JSON|*.json" }
   ]
 }

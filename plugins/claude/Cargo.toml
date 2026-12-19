@@ -6,6 +6,7 @@ description = "Plugin do Claude Code para a Dynamic Island (avisos via hooks, se
 
 [dependencies]
 island-sdk = { workspace = true }
+island-http = { workspace = true }
 # preserve_order: o settings.json do Claude Code é reescrito sem embaralhar as chaves.
 serde_json = { workspace = true, features = ["preserve_order"] }
 windows = { version = "0.61", features = [

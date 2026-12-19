@@ -46,6 +46,7 @@ dependencies = [
 name = "island-claude"
 version = "1.0.0"
 dependencies = [
+ "island-http",
  "island-sdk",
  "serde_json",
  "windows",
