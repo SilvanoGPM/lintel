@@ -629,7 +629,8 @@ fn poll_tick(hwnd: HWND) {
     }
     let inside = cursor_inside(hwnd);
     let action = with_state(|s| match s.mode {
-        Mode::Hidden if s.config.reveal_on_hover && !s.hidden_for_fullscreen => match zone_hit(s, pt) {
+        // Com a paleta aberta a ilha fica escondida: o cursor no topo não a revela.
+        Mode::Hidden if s.config.reveal_on_hover && !s.hidden_for_fullscreen && !s.palette_open => match zone_hit(s, pt) {
             Some(handle) => {
                 let since = *s.zone_since.get_or_insert_with(Instant::now);
                 if since.elapsed().as_millis() as u32 >= s.config.reveal_delay_ms {
@@ -683,7 +684,10 @@ fn reveal(hwnd: HWND, handle: Option<HMONITOR>, by_zone: bool) {
     }
     go(hwnd, Mode::Compact);
     // Depois de `go` (que zera a marca ao sair do compacto): o cursor ainda não está na ilha.
-    if by_zone && !cursor_inside(hwnd) {
+    // Só se a ilha apareceu mesmo (com a paleta aberta, `go` não a mostra): uma marca presa
+    // com a ilha escondida impediria a volta dela ao repouso (`settle_rest`).
+    let shown = with_state(|s| s.mode == Mode::Compact) == Some(true);
+    if by_zone && shown && !cursor_inside(hwnd) {
         with_state(|s| s.zone_reveal = true);
         update_poll(hwnd);
     }
@@ -1354,6 +1358,11 @@ pub fn set_palette_open(open: bool) {
         s.palette_open = open;
         if open {
             s.opened_by_hotkey = false;
+        }
+        // A ilha está escondida sob a paleta: nenhuma revelação pela zona vale ao fechar.
+        if s.mode == Mode::Hidden {
+            s.zone_reveal = false;
+            s.zone_since = None;
         }
         s.host.set_palette_open(open);
         s.hwnd
