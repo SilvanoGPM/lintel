@@ -587,6 +587,11 @@ pub fn open_page(page: Option<&str>) {
     }
 }
 
+/// A janela das configurações, se aberta.
+pub fn window_handle() -> Option<HWND> {
+    SETTINGS_HWND.with(Cell::get)
+}
+
 /// A janela de configurações está aberta?
 pub fn is_open() -> bool {
     SETTINGS_HWND.with(|h| h.get().is_some())
@@ -3266,7 +3271,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_DESTROY => {
             teardown();
+            window::update_settings_cover();
             LRESULT(0)
+        }
+
+        // Moveu, mudou de tamanho, minimizou ou maximizou: a ilha confere se está por cima dela.
+        WM_EXITSIZEMOVE | WM_SIZE => {
+            window::update_settings_cover();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

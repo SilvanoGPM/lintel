@@ -187,6 +187,7 @@ Com a ilha rodando, uma segunda chamada do `dynamic-island.exe` manda o pedido p
 | `ISLAND_INSTANCE=nome` | Roda uma instância separada (outra janela, outro canal da linha de comando). |
 | `ISLAND_CONFIG=C:\caminho\teste.toml` | Usa outro arquivo de configurações. Plugins, dados e logs ficam na pasta dele (testes isolados). |
 | `ISLAND_TEST_NOACTIVATE=1` | Paleta e configurações abrem sem roubar o foco (testes automatizados). |
+| `ISLAND_TEST_SETTINGS_FG=1` | Trata as configurações como janela em primeiro plano (para testar a ilha escondida por baixo delas sem tirar o foco). |
 | `ISLAND_SETTINGS_AT=x,y` | Abre as configurações nessa posição. |
 | `ISLAND_D3D=hardware` | Desenha com a GPU (o padrão, WARP, gasta ~50 MB a menos). |
 

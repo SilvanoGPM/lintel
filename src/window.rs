@@ -150,6 +150,9 @@ struct State {
     poll_running: bool,
     /// Tela de configurações numa página de posição/aparência: ilha fixa, compacta e arrastável.
     preview: bool,
+    /// As configurações estão em primeiro plano por baixo da ilha (escura sobre escuro, a ilha
+    /// quase some e pegaria os cliques do cabeçalho delas): a ilha fica escondida.
+    settings_covered: bool,
     drag: Option<Drag>,
     /// Arrastando a barra de uma mídia: (plugin, ação, chave da barra).
     seek: Option<(String, String, String)>,
@@ -254,6 +257,7 @@ pub fn run() -> Result<()> {
                 zone_reveal: false,
                 poll_running: false,
                 preview: false,
+                settings_covered: false,
                 drag: None,
                 seek: None,
                 host,
@@ -464,7 +468,7 @@ fn relayout(hwnd: HWND) {
 /// A faixa no topo da janela que detecta o mouse com a ilha escondida (só na zona "Só a
 /// ilha": as outras zonas são vigiadas por `poll_tick`, sem capturar cliques).
 fn hidden_strip(s: &State) -> Option<(i32, i32, i32)> {
-    if !s.config.reveal_on_hover || s.config.trigger_zone != TriggerZone::Island {
+    if !s.config.reveal_on_hover || s.config.trigger_zone != TriggerZone::Island || settings_hide(s) {
         return None;
     }
     let shape = s.island.shape(false);
@@ -630,7 +634,7 @@ fn poll_tick(hwnd: HWND) {
     let inside = cursor_inside(hwnd);
     let action = with_state(|s| match s.mode {
         // Com a paleta aberta a ilha fica escondida: o cursor no topo não a revela.
-        Mode::Hidden if s.config.reveal_on_hover && !s.hidden_for_fullscreen && !s.palette_open => match zone_hit(s, pt) {
+        Mode::Hidden if s.config.reveal_on_hover && !s.hidden_for_fullscreen && !s.palette_open && !settings_hide(s) => match zone_hit(s, pt) {
             Some(handle) => {
                 let since = *s.zone_since.get_or_insert_with(Instant::now);
                 if since.elapsed().as_millis() as u32 >= s.config.reveal_delay_ms {
@@ -697,7 +701,7 @@ fn reveal(hwnd: HWND, handle: Option<HMONITOR>, by_zone: bool) {
 
 /// Estado de repouso: escondida, ou compacta quando algo pede a ilha sempre à vista.
 fn rest_mode(s: &State) -> Mode {
-    if s.palette_open {
+    if s.palette_open || settings_hide(s) {
         return Mode::Hidden;
     }
     let keep = s.preview
@@ -790,6 +794,52 @@ fn go(hwnd: HWND, mode: Mode) {
 
 /// Leva a ilha ao estado de repouso, se nada a estiver segurando (mouse em cima, aberta
 /// pelo atalho, arrasto, tela cheia). Não mexe na ilha expandida.
+/// A ilha some por causa das configurações (fora das páginas que a pré-visualizam).
+fn settings_hide(s: &State) -> bool {
+    s.settings_covered && !s.preview
+}
+
+/// Confere se as configurações estão em primeiro plano por baixo da ilha compacta e, se isso
+/// mudou, esconde a ilha ou a traz de volta. Chamada quando o primeiro plano muda e quando a
+/// janela das configurações abre, fecha, move ou muda de tamanho.
+pub fn update_settings_cover() {
+    let Some(hwnd) = with_state(|s| s.hwnd) else { return };
+    let covered = unsafe {
+        let settings = crate::settings::window_handle();
+        // `ISLAND_TEST_SETTINGS_FG`: testes sem tirar o foco de quem usa o PC.
+        let test_fg = std::env::var_os("ISLAND_TEST_SETTINGS_FG").is_some();
+        match settings.filter(|h| (test_fg || GetForegroundWindow() == *h) && !IsIconic(*h).as_bool()) {
+            None => false,
+            Some(settings) => {
+                let (mut win, mut set) = (RECT::default(), RECT::default());
+                let _ = GetWindowRect(hwnd, &mut win);
+                let _ = GetWindowRect(settings, &mut set);
+                with_state(|s| {
+                    // A área da ilha compacta (com as orelhas), em px de tela.
+                    let shape = s.island.shape(false);
+                    let ear = s.island.ear_size();
+                    let left = win.left + (shape.x - ear) as i32;
+                    let right = win.left + (shape.x + shape.w + ear) as i32;
+                    let bottom = win.top + (shape.y + shape.h) as i32;
+                    set.left < right && set.right > left && set.top < bottom && set.bottom > win.top
+                })
+                .unwrap_or(false)
+            }
+        }
+    };
+    let changed = with_state(|s| std::mem::replace(&mut s.settings_covered, covered) != covered);
+    if changed == Some(true) {
+        if covered {
+            with_state(|s| {
+                s.zone_reveal = false;
+                s.zone_since = None;
+            });
+        }
+        settle_rest(hwnd);
+        apply_region(hwnd);
+    }
+}
+
 fn settle_rest(hwnd: HWND) {
     let Some((mode, rest, busy)) = with_state(|s| {
         let busy = s.hidden_for_fullscreen || s.drag.is_some() || s.zone_reveal || s.opened_by_hotkey;
@@ -827,6 +877,7 @@ unsafe extern "system" fn on_foreground_changed(
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
     );
     update_fullscreen_visibility(hwnd);
+    update_settings_cover();
     // Aberta pelo atalho e o usuário foi para outro app sem passar pela ilha: fecha (se o
     // fechamento automático estiver ligado). A barra de tarefas e as janelas do próprio app
     // (menu da bandeja, configurações) não contam: clicar no ícone da bandeja ativa a barra
