@@ -4,7 +4,12 @@
 //! espera mudanças nessas chaves (sem ficar consultando) e mostra um pontinho na ilha
 //! compacta: verde com a câmera, laranja só com o microfone.
 //!
+//! Windows recentes (build 26xxx) não anotam mais o uso nessas chaves: por isso o plugin também
+//! acompanha o uso ao vivo (`live.rs`: sessões de gravação e monitor de câmeras) e junta os dois.
+//!
 //! `ISLAND_PRIVACY_ROOT` troca a raiz (sob HKCU) para testes, sem tocar nas chaves reais.
+
+mod live;
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -158,7 +163,18 @@ fn scan() -> Usage {
 }
 
 enum Custom {
+    /// Pelo registro (Windows até 24H2).
     Changed(Usage),
+    /// Ao vivo (sessões de áudio e monitor de câmeras).
+    Live(Usage),
+}
+
+/// Junta o que o registro e a leitura ao vivo dizem.
+fn merge(a: &Usage, b: &Usage) -> Usage {
+    Usage {
+        camera: a.camera.union(&b.camera).cloned().collect(),
+        microphone: a.microphone.union(&b.microphone).cloned().collect(),
+    }
 }
 
 /// Espera mudanças nas duas chaves (com uma releitura a cada 15 s por garantia) e avisa
@@ -250,13 +266,14 @@ struct Plugin {
     ctx: Ctx,
     cfg: Settings,
     raw: Usage,
+    live: Usage,
     shown: Usage,
     started: bool,
 }
 
 impl Plugin {
     fn publish(&mut self) {
-        let u = self.cfg.filter(&self.raw);
+        let u = self.cfg.filter(&merge(&self.raw, &self.live));
         // Aviso só para o que começou agora (não ao abrir a ilha com uma chamada já em curso).
         if self.cfg.alert && self.started {
             let new_cam: BTreeSet<String> = u.camera.difference(&self.shown.camera).cloned().collect();
@@ -338,13 +355,26 @@ impl Plugin {
 
 fn main() {
     run::<Custom>(|ctx: Ctx, rx, tx| {
-        let mut p = Plugin { ctx, cfg: Settings::from(&Value::Null), raw: Usage::default(), shown: Usage::default(), started: false };
+        let mut p = Plugin {
+            ctx,
+            cfg: Settings::from(&Value::Null),
+            raw: Usage::default(),
+            live: Usage::default(),
+            shown: Usage::default(),
+            started: false,
+        };
         let mut watching = Some(tx);
         for event in rx {
             match event {
                 Event::Host(HostMsg::Init { settings, .. }) => {
                     p.cfg = Settings::from(&settings);
                     if let Some(tx) = watching.take() {
+                        let live_tx = tx.clone();
+                        live::watch(move |u| {
+                            let names = |set: BTreeSet<String>| set.iter().map(|exe| app_name(exe, false)).collect();
+                            let usage = Usage { camera: names(u.camera), microphone: names(u.microphone) };
+                            live_tx.send(Event::Custom(Custom::Live(usage))).is_ok()
+                        });
                         watch(tx);
                     }
                 }
@@ -356,6 +386,10 @@ fn main() {
                 Event::Host(_) => {}
                 Event::Custom(Custom::Changed(u)) => {
                     p.raw = u;
+                    p.publish();
+                }
+                Event::Custom(Custom::Live(u)) => {
+                    p.live = u;
                     p.publish();
                 }
             }

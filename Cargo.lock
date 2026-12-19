@@ -103,6 +103,7 @@ dependencies = [
  "island-sdk",
  "serde_json",
  "windows",
+ "windows-core",
 ]
 
 [[package]]
